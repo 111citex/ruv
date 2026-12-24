@@ -13,6 +13,11 @@ pub struct Built { pub program: PathBuf, pub pieces: PathBuf, pub folders: Vec<P
 type Pieces = Vec<Vec<u8>>;
 struct Version { pieces: Pieces, sources: Sources }
 
+/// Shaders, texts and the like: a program reads them when it starts, or they're inside of it. Code can be swapped either way.
+fn asset(p: &Path) -> bool { p.extension().is_none_or(|x| x != "rs" && x != "toml") }
+fn code(s: &Sources) -> Sources { s.iter().filter(|x| !asset(x.0)).map(|(k, v)| (k.clone(), v.clone())).collect() }
+fn assets(old: &Sources, new: &Sources) -> Vec<PathBuf> { old.keys().chain(new.keys()).filter(|p| asset(p) && old.get(*p) != new.get(*p)).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect() }
+
 fn sources(folders: &[PathBuf]) -> Sources {
     fn walk(d: &Path, o: &mut Sources) {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
@@ -95,6 +100,10 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
     let mut next: Option<(Version, Option<String>)> = None;
     let mut last: Option<(Instant, Vec<String>)> = None;
     let mut held: Option<(Instant, Instant)> = None;
+    // What it was started with, and the changed files that were mentioned already.
+    let mut began = now.sources.clone();
+    let mut told: Vec<(PathBuf, Option<String>)> = vec![];
+    let mut lost = false;
     ui.done("Hot", if allowed { "changes are swapped in as you save. That can be unstable" } else { "save a change, and it can be swapped in" }, "u undoes, r restarts, q quits");
 
     loop {
@@ -107,6 +116,8 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
                     (built, allowed, next, process) = (b, false, None, None);
                     before.clear();
                     now = load(&built)?;
+                    began = now.sources.clone();
+                    told.clear();
                     child = start(&built, args)?;
                     born = Instant::now();
                     continue
@@ -115,7 +126,12 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
             }
         }
         // What it's made of is read now: the next build replaces its file.
-        if process.is_none() && born.elapsed() > Duration::from_millis(400) { process = Process::new(child.id() as i32).ok() }
+        if process.is_none() && born.elapsed() > Duration::from_millis(400) {
+            process = match Process::new(child.id() as i32) {
+                Ok(p) => Some(p),
+                Err(e) => { if born.elapsed() > Duration::from_secs(3) && !lost { lost = true; ui.alert(&format!("Can't get into the program to swap: {e:#}")) } None }
+            }
+        }
 
         let mut again = false;
         if process.is_some() && watch.wait(if held.is_some() { 5 } else { 30 }) {
@@ -126,9 +142,16 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
                 Some(b) => {
                     let v = load(&b)?;
                     built = b;
-                    if v.sources == now.sources { next = None } else {
-                        let why = shape::restart(&now.sources, &v.sources);
+                    let files: Vec<_> = assets(&began, &v.sources).into_iter().map(|p| { let s = v.sources.get(&p).cloned(); (p, s) }).collect();
+                    if !files.is_empty() && files != told {
+                        ui.alert(&format!("{} is only read at the start. Press r to restart with it", files.iter().take(3).filter_map(|f| f.0.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ")));
+                    }
+                    told = files;
+                    let (old, new) = (code(&now.sources), code(&v.sources));
+                    if old == new { now.sources = v.sources; next = None } else {
+                        let why = shape::restart(&old, &new);
                         match &why {
+                            Some(_) if matches!(&next, Some((_, x)) if *x == why) => {}
                             Some(w) => ui.alert(&format!("Restart needed: {w}. Press Enter when you're ready")),
                             None if !allowed => ui.alert(&format!("Ready. Hold Enter for {seconds} seconds to swap it into the running program. It may crash it")),
                             None => {}
@@ -163,14 +186,18 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
                     if part >= 1.0 { go = true; held = None; ui.clear() }
                 }
                 Some(_) => { held = None; ui.clear() }
-                None => held = None,
+                None => { again = !told.is_empty(); held = None }
             }
         }
         if again {
-            if next.is_none() { let Some(b) = build(false)? else { continue }; built = b; }
+            // Always: something else may have put its own build in the place of the program.
+            let Some(b) = build(false)? else { ui.alert("Not restarted, it doesn't compile"); continue };
+            built = b;
             let _ = child.kill();
             child.wait()?;
-            now = match next.take() { Some((v, _)) => v, None => load(&built)? };
+            now = load(&built)?;
+            (next, began, lost) = (None, now.sources.clone(), false);
+            told.clear();
             before.clear();
             (process, last, held) = (None, None, None);
             child = start(&built, args)?;

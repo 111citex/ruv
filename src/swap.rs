@@ -78,7 +78,8 @@ impl Process {
     /// `pid` has to be our own child, others aren't ours to change.
     pub fn new(pid: i32) -> Result<Self> {
         let mem = fs::File::options().read(true).write(true).open(format!("/proc/{pid}/mem"))?;
-        let exe = fs::read_link(format!("/proc/{pid}/exe"))?;
+        // Its file may be gone or replaced by now. What runs can still be read.
+        let exe = PathBuf::from(fs::read_link(format!("/proc/{pid}/exe"))?.to_string_lossy().trim_end_matches(" (deleted)"));
         let mut first: BTreeMap<PathBuf, u64> = BTreeMap::new();
         for l in fs::read_to_string(format!("/proc/{pid}/maps"))?.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
@@ -92,7 +93,7 @@ impl Process {
         order.sort_by_key(|(p, _)| (*p != exe, !p.to_string_lossy().contains("/.ruv/")));
         for (p, base) in order {
             let ours = p == exe || p.to_string_lossy().contains("/.ruv/");
-            let Ok(data) = fs::read(&p) else { continue };
+            let Ok(data) = (if p == exe { fs::read(format!("/proc/{pid}/exe")) } else { fs::read(&p) }) else { continue };
             let Ok(f) = object::File::parse(&*data) else { continue };
             let mut add = |s: object::Symbol| {
                 // Some of the system's functions are chosen when starting. Their address here is only of what chooses.

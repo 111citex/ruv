@@ -167,7 +167,7 @@ fn real() -> Result<i32> {
         if o.release { bail!("release builds can't be changed while they run") }
         let ws = manifest::workspace(cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()).context("there's no Cargo.toml here or above")?)?.0;
         // It would build the same things at the same time.
-        let _ = daemon::stop(&ws);
+        let _instead = daemon::instead(&ws);
         let build = |loud: bool| -> Result<Option<live::Built>> {
             let g = graph::load(&cwd, &o, &flags)?;
             let set = exec::Settings { flags: flags.clone(), linker: linker.clone(), json: false, quiet: !loud, start: std::time::Instant::now(), prelink: true, hot: true, release: false, clippy: None };

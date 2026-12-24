@@ -28,6 +28,22 @@ fn hold(project: &Path) -> Result<Option<fs::File>> {
 
 fn set(project: &Path, k: &str) -> bool { config::ours(project).get("daemon").and_then(|d| d.get(k)).and_then(|x| x.as_bool()) != Some(false) }
 
+/// Stops it, and keeps it from starting for as long as the result lives. `ruv run hot` builds by itself, and in its own way:
+/// what the daemon makes would take the place of the program.
+pub fn instead(project: &Path) -> Option<fs::File> {
+    use std::io::Write;
+    let _ = stop(project);
+    let t = Instant::now();
+    loop {
+        // It may be saving to disk.
+        match hold(project) {
+            Ok(Some(mut f)) => { let _ = f.set_len(0).and_then(|_| f.write_all(b"run hot")); return Some(f) }
+            _ if t.elapsed() > Duration::from_secs(5) => return None,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// Remembers this command for the next save, and starts the daemon if there's none. Never gets in the way of a build.
 pub fn note(project: &Path, verb: &str, args: &[String], folders: &[PathBuf], used: &[PathBuf]) {
     let (on, ahead) = (set(project, "enabled"), set(project, "build_after_check"));
