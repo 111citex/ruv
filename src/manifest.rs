@@ -23,14 +23,14 @@ pub struct Dep {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Target { #[serde(deserialize_with = "kind")] pub kind: Word, pub name: String, pub src: PathBuf, pub crate_types: Vec<String>, pub edition: String, pub required: Vec<String> }
+pub struct Target { #[serde(deserialize_with = "kind")] pub kind: Word, pub name: String, pub src: PathBuf, pub crate_types: Vec<String>, pub edition: String, pub required: Vec<String>, /** Has tests in it, uses the usual test runner, and has examples in its documentation to test. */ pub test: bool, pub harness: bool, pub doctest: bool }
 
 /// Named, because serde would try to borrow a plain `&str` from the input.
 type Word = &'static str;
 
 fn kind<'a, D: serde::Deserializer<'a>>(d: D) -> Result<&'static str, D::Error> {
     let s: String = serde::Deserialize::deserialize(d)?;
-    ["lib", "proc-macro", "bin", "example", "custom-build"].into_iter().find(|k| *k == s).ok_or_else(|| serde::de::Error::custom("unknown kind"))
+    ["lib", "proc-macro", "bin", "example", "test", "bench", "custom-build"].into_iter().find(|k| *k == s).ok_or_else(|| serde::de::Error::custom("unknown kind"))
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -131,6 +131,8 @@ fn targets(dir: &Path, t: &Table, package: &Table, name: &str, edition: &str) ->
     let mut out = vec![];
     let make = |kind, v: Option<&Value>, name: String, src: PathBuf, types: Vec<String>| Target {
         kind, name, src, crate_types: types, required: list(v.and_then(|v| v.get("required-features"))),
+        test: v.and_then(|v| v.get("test")?.as_bool()).unwrap_or(!matches!(kind, "example" | "bench" | "custom-build")), harness: v.and_then(|v| v.get("harness")?.as_bool()).unwrap_or(true),
+        doctest: v.and_then(|v| v.get("doctest")?.as_bool()).unwrap_or(true) && matches!(kind, "lib" | "proc-macro"),
         edition: v.and_then(|v| v.get("edition")?.as_str()).unwrap_or(edition).to_owned(),
     };
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -143,7 +145,7 @@ fn targets(dir: &Path, t: &Table, package: &Table, name: &str, edition: &str) ->
         let kind = if types == ["proc-macro"] { "proc-macro" } else { "lib" };
         out.push(make(kind, lib, lib.and_then(|l| text(l, "name")).unwrap_or(name.replace('-', "_")), dir.join(src), types));
     }
-    for (kind, key, folder) in [("bin", "bin", "src/bin"), ("example", "example", "examples")] {
+    for (kind, key, folder) in [("bin", "bin", "src/bin"), ("example", "example", "examples"), ("test", "test", "tests"), ("bench", "bench", "benches")] {
         let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
         if kind == "bin" && dir.join("src/main.rs").is_file() { found.insert(name.into(), dir.join("src/main.rs")); }
         for e in fs::read_dir(dir.join(folder)).into_iter().flatten().flatten() {
@@ -152,7 +154,7 @@ fn targets(dir: &Path, t: &Table, package: &Table, name: &str, edition: &str) ->
             if let Some(n) = f.strip_suffix(".rs") && p.is_file() { found.insert(n.into(), p); }
             else if p.join("main.rs").is_file() { found.insert(f, p.join("main.rs")); }
         }
-        let auto = package.get(&format!("auto{key}s")).and_then(Value::as_bool) != Some(false);
+        let auto = package.get(&if key == "bench" { "autobenches".to_owned() } else { format!("auto{key}s") }).and_then(Value::as_bool) != Some(false);
         let mut listed = vec![];
         for v in t.get(key).and_then(Value::as_array).into_iter().flatten() {
             let n = text(v, "name").context("a target has no name")?;

@@ -14,7 +14,7 @@ pub struct Pkg { pub manifest: Manifest, pub source: Option<String>, pub checksu
 pub struct Profile { pub opt: String, pub debug: String, pub debug_assertions: bool, pub overflow_checks: bool, pub incremental: bool, pub panic: String, pub codegen_units: Option<i64>, pub lto: String, pub strip: String, pub split_debuginfo: Option<String> }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Mode { Build, Check, RunScript }
+pub enum Mode { Build, Check, RunScript, /** With its tests in it. */ Test, CheckTest }
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Key { pub pkg: usize, pub target: usize, pub mode: Mode, pub host: bool, pub features: Vec<String>, pub profile: Profile }
@@ -25,7 +25,7 @@ pub struct Unit { pub key: Key, /** Name to import it by, and which unit. */ pub
 pub struct Graph { pub pkgs: Vec<Pkg>, pub units: Vec<Unit>, pub roots: Vec<usize>, pub ws_root: PathBuf, pub tool: Toolchain, pub config: Table }
 
 #[derive(Default, Clone, Debug)]
-pub struct Options { pub check: bool, pub release: bool, pub packages: Vec<String>, pub workspace: bool, pub features: Vec<String>, pub all_features: bool, pub no_default: bool, pub bin: Option<String>, pub example: Option<String> }
+pub struct Options { /** Build the tests. */ pub test: bool, /** Check tests, examples and benches too. */ pub all_targets: bool, /** Only these: `lib`, `doc`, or a test by its name. */ pub only: Option<String>, pub check: bool, pub release: bool, pub packages: Vec<String>, pub workspace: bool, pub features: Vec<String>, pub all_features: bool, pub no_default: bool, pub bin: Option<String>, pub example: Option<String> }
 
 /// Asking rustc takes several starts of it, so the answers are kept until what picks or is the compiler changes.
 pub fn toolchain(flags: &[String]) -> Result<Toolchain> {
@@ -118,19 +118,19 @@ fn find_package(d: &Path, name: &str, depth: usize) -> Option<PathBuf> {
 
 type Active = BTreeMap<(usize, bool), BTreeSet<String>>;
 
-struct Features<'a> { pkgs: &'a [Pkg], split: bool, on: Active, deps: BTreeSet<(usize, bool, String)>, waiting: BTreeMap<(usize, bool, String), BTreeSet<String>>, tool: &'a Toolchain }
+struct Features<'a> { pkgs: &'a [Pkg], split: bool, /** Those whose dependencies for development count. */ dev: Vec<usize>, on: Active, deps: BTreeSet<(usize, bool, String)>, waiting: BTreeMap<(usize, bool, String), BTreeSet<String>>, tool: &'a Toolchain }
 
 impl Features<'_> {
     fn is_macro(&self, p: usize) -> bool { self.pkgs[p].manifest.targets.iter().any(|t| t.kind == "proc-macro") }
 
     fn edges(&self, p: usize, host: bool, name: Option<&str>) -> Result<Vec<(Dep, usize, bool)>> {
         for (d, what) in &self.pkgs[p].missing {
-            let wanted = name.map_or(!d.optional, |n| n == d.name) && d.kind != Kind::Dev;
+            let wanted = name.map_or(!d.optional, |n| n == d.name) && (d.kind != Kind::Dev || self.dev.contains(&p));
             if wanted && d.target.as_ref().map_or(Ok(true), |t| cfg::matches(t, &self.tool.host, &self.tool.cfg))? { bail!("{what} isn't downloaded") }
         }
         let mut out = vec![];
         for (d, to) in &self.pkgs[p].links {
-            if d.kind == Kind::Dev || name.is_some_and(|n| n != d.name) { continue }
+            if (d.kind == Kind::Dev && !self.dev.contains(&p)) || name.is_some_and(|n| n != d.name) { continue }
             if let Some(t) = &d.target && !cfg::matches(t, &self.tool.host, &self.tool.cfg)? { continue }
             out.push((d.clone(), *to, self.split && (host || d.kind == Kind::Build || self.is_macro(*to))));
         }
@@ -224,6 +224,8 @@ fn profile(tables: &[&Table], release: bool, pkg: &Pkg, host: bool) -> Profile {
     p
 }
 
+fn named_test(o: &Options, n: &str) -> bool { o.only.as_deref().and_then(|x| x.strip_prefix("test=")) == Some(n) }
+
 struct Builder<'a> { pkgs: &'a [Pkg], features: Features<'a>, tables: Vec<&'a Table>, opt: &'a Options, units: Vec<Unit>, seen: HashMap<(usize, usize, Mode, bool), usize>, same: HashMap<(Key, Vec<(String, usize)>), usize>, debug: HashMap<(usize, usize, Mode, Vec<String>), String> }
 
 impl Builder<'_> {
@@ -236,15 +238,19 @@ impl Builder<'_> {
         let features: Vec<String> = self.features.on.get(&(p, split)).with_context(|| format!("{} was never activated", self.pkgs[p].manifest.name))?.iter().cloned().collect();
         let script = self.pkgs[p].manifest.targets[target].kind == "custom-build";
         let mut key = Key { pkg: p, target, mode, host, features, profile: profile(&self.tables, self.opt.release, &self.pkgs[p], host || (script && mode == Mode::Build)) };
+        // The test runner has to catch a failing test.
+        if matches!(mode, Mode::Test | Mode::CheckTest) || self.opt.test { key.profile.panic = "unwind".into() }
         // Build tools go without debug info, unless the app needs the same crate anyway: then one does for both.
         if host && let Some(d) = self.debug.get(&(p, target, mode, key.features.clone())) { key.profile.debug = d.clone() }
         let mut deps = vec![];
         let kind = self.pkgs[p].manifest.targets[target].kind;
         let edges = self.features.edges(p, split, None)?;
-        let lib_mode = |host: bool| if host || mode != Mode::Check { Mode::Build } else { Mode::Check };
+        let lib_mode = |host: bool| if host || !matches!(mode, Mode::Check | Mode::CheckTest) { Mode::Build } else { Mode::Check };
+        // Only what isn't shipped may use them.
+        let dev = matches!(mode, Mode::Test | Mode::CheckTest) || matches!(kind, "example" | "test" | "bench");
         for (d, to, _) in edges {
             if d.optional && !self.features.deps.contains(&(p, split, d.name.clone())) { continue }
-            if (d.kind == Kind::Build) != script { continue }
+            if (d.kind == Kind::Build) != script || (d.kind == Kind::Dev && !dev) { continue }
             let Some(lib) = self.target(to, |k| k == "lib" || k == "proc-macro") else { continue };
             let h = host || script || self.features.is_macro(to);
             if mode == Mode::RunScript { continue }
@@ -259,7 +265,7 @@ impl Builder<'_> {
             }
         } else if !script {
             if let Some(s) = self.target(p, |k| k == "custom-build") { let u = self.unit(p, s, Mode::RunScript, host)?; deps.push(("build_script_run".into(), u)) }
-            if (kind == "bin" || kind == "example") && let Some(l) = self.target(p, |k| k == "lib") { let u = self.unit(p, l, mode, host)?; deps.push((self.pkgs[p].manifest.targets[l].name.replace('-', "_"), u)) }
+            if matches!(kind, "bin" | "example" | "test" | "bench") && let Some(l) = self.target(p, |k| k == "lib" || (k == "proc-macro" && kind != "bin")) { let u = self.unit(p, l, if self.features.is_macro(p) { Mode::Build } else { lib_mode(host) }, host || self.features.is_macro(p))?; deps.push((self.pkgs[p].manifest.targets[l].name.replace('-', "_"), u)) }
         }
         deps.sort();
         deps.dedup();
@@ -312,7 +318,7 @@ pub fn load(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> {
     for d in cwd.ancestors().map(|d| d.join(".cargo")).chain(homes) { paths.extend([d.join("config"), d.join("config.toml")]) }
     for d in cwd.ancestors().chain(g.ws_root.ancestors()) { paths.push(d.join("Cargo.toml")) }
     for d in &g.local {
-        paths.extend(["Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs", "src/bin", "examples"].map(|f| d.join(f)));
+        paths.extend(["Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs", "src/bin", "examples", "tests", "benches"].map(|f| d.join(f)));
         paths.extend(d.ancestors().skip(1).take_while(|a| a.starts_with(&g.ws_root)).map(|a| a.join("Cargo.toml")));
         if let Ok((w, _)) = manifest::workspace(d) { paths.push(w.join("Cargo.toml")) }
     }
@@ -486,7 +492,7 @@ fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
 
     let edition = ws.1.get("package").and_then(|_| index(&ws.0)).map(|i| pkgs[i].manifest.edition.clone());
     let resolver = resolver(&ws.1, edition.as_deref());
-    let mut features = Features { pkgs: &pkgs, split: resolver != "1", on: BTreeMap::new(), deps: BTreeSet::new(), waiting: BTreeMap::new(), tool: &tool };
+    let mut features = Features { pkgs: &pkgs, split: resolver != "1", dev: if opt.test || opt.all_targets { chosen.clone() } else { vec![] }, on: BTreeMap::new(), deps: BTreeSet::new(), waiting: BTreeMap::new(), tool: &tool };
     for &p in &chosen {
         features.package(p, false)?;
         if !opt.no_default { features.feature(p, false, "default")? }
@@ -494,25 +500,41 @@ fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
         for f in &opt.features { if f.contains('/') || chosen.len() == 1 || pkgs[p].manifest.features.contains_key(f) { features.value(p, false, f)? } }
     }
 
-    let name = if opt.release { "release" } else { "dev" };
-    let tables: Vec<&Table> = [&ws.1, &config].into_iter().filter_map(|t| t.get("profile")?.get(name)?.as_table()).collect();
+    let names: &[&str] = match (opt.release, opt.test || opt.all_targets && !opt.check) { (true, _) => &["release"], (_, true) => &["dev", "test"], _ => &["dev"] };
+    let tables: Vec<&Table> = names.iter().flat_map(|n| [&ws.1, &config].into_iter().filter_map(move |t| t.get("profile")?.get(*n)?.as_table())).collect();
     let mut b = Builder { pkgs: &pkgs, features, tables, opt, units: vec![], seen: HashMap::new(), same: HashMap::new(), debug: HashMap::new() };
     let mut wanted = vec![];
     for &p in &chosen {
         for (i, t) in pkgs[p].manifest.targets.iter().enumerate() {
-            let one = opt.bin.is_some() || opt.example.is_some();
-            let want = match t.kind { "bin" => opt.bin.as_ref().map_or(!one, |b| *b == t.name), "example" => opt.example.as_ref() == Some(&t.name), "lib" | "proc-macro" => !one, _ => false };
+            let one = opt.bin.is_some() || opt.example.is_some() || opt.only.is_some();
             let has = t.required.iter().all(|f| b.features.on[&(p, false)].contains(f));
+            if opt.test || opt.all_targets {
+                let (plain, tested) = if opt.test { (Mode::Build, Mode::Test) } else { (Mode::Check, Mode::CheckTest) };
+                let named = |o: &Option<String>| o.as_deref() == Some(&t.name);
+                let mut modes = vec![];
+                match t.kind {
+                    "lib" | "proc-macro" => { if t.test && (!one || opt.only.as_deref() == Some("lib")) { modes.push(tested) } if opt.all_targets || (t.doctest && t.crate_types.iter().any(|c| c == "lib" || c == "rlib") && (!one || opt.only.as_deref() == Some("doc"))) { modes.push(plain) } }
+                    // Tests in their own files may start the programs.
+                    "bin" => { if t.test && (!one || named(&opt.bin)) { modes.push(tested) } if opt.all_targets || (pkgs[p].manifest.targets.iter().any(|x| x.kind == "test" && (!one || named_test(opt, &x.name))) && !matches!(opt.only.as_deref(), Some("lib" | "doc"))) { modes.push(plain) } }
+                    "example" => if !one || named(&opt.example) { modes.push(if t.test && opt.test { tested } else { plain }) },
+                    "test" => if !one || named_test(opt, &t.name) { modes.push(tested) },
+                    "bench" => if opt.all_targets { modes.push(tested) },
+                    _ => {}
+                }
+                if has { wanted.extend(modes.into_iter().map(|m| (p, i, m))) } else if one && !modes.is_empty() { bail!("`{}` needs the features {}", t.name, t.required.join(", ")) }
+                continue
+            }
+            let want = match t.kind { "bin" => opt.bin.as_ref().map_or(!one, |b| *b == t.name), "example" => opt.example.as_ref() == Some(&t.name), "lib" | "proc-macro" => !one, _ => false };
             if want && !has && one { bail!("`{}` needs the features {}", t.name, t.required.join(", ")) }
-            if want && has { wanted.push((p, i)) }
+            if want && has { wanted.push((p, i, if opt.check { Mode::Check } else { Mode::Build })) }
         }
     }
     // Once to see what the app itself needs, then with that known.
-    let mode = if opt.check { Mode::Check } else { Mode::Build };
-    for &(p, i) in &wanted { b.unit(p, i, mode, false)?; }
+    let side = |p: usize, i: usize| pkgs[p].manifest.targets[i].kind == "proc-macro" && opt.test;
+    for &(p, i, mode) in &wanted { b.unit(p, i, mode, side(p, i))?; }
     b.debug = b.units.iter().filter(|u| !u.key.host).map(|u| ((u.key.pkg, u.key.target, u.key.mode, u.key.features.clone()), u.key.profile.debug.clone())).collect();
     (b.units, b.seen, b.same) = (vec![], HashMap::new(), HashMap::new());
-    let roots = wanted.iter().map(|&(p, i)| b.unit(p, i, mode, false)).collect::<Result<Vec<_>>>()?;
+    let roots = wanted.iter().map(|&(p, i, mode)| b.unit(p, i, mode, side(p, i))).collect::<Result<Vec<_>>>()?;
     let units = b.units;
     if roots.is_empty() { bail!("there's nothing to build") }
     let globs = manifest::list(ws.1.get("workspace").and_then(|w| w.get("members"))).iter().filter_map(|m| Some(ws.0.join(m.split_once('*')?.0.rsplit_once('/').map_or("", |x| x.0)))).collect();

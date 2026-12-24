@@ -18,6 +18,8 @@ struct State { out: Vec<Option<Out>>, done: Vec<bool>, failed: Vec<bool>, starte
 
 pub struct Exec<'a> { g: &'a Graph, set: &'a Settings, pub idents: Vec<String>, closure: Vec<Vec<usize>>, rank: Vec<f64>, state: Mutex<State>, wake: Condvar, jobs: jobserver::Client, rustc: PathBuf, pub ui: Ui, memory: u64 }
 
+pub struct Test { pub name: String, /** What it was made from, and the programs it may start. */ pub id: String, /** Or it's documentation. */ pub program: Option<PathBuf>, pub harness: bool, pub dir: PathBuf, pub env: Vec<(String, String)>, pub doc: Vec<String> }
+
 fn crate_name(s: &str) -> String { s.replace('-', "_") }
 
 impl<'a> Exec<'a> {
@@ -26,7 +28,7 @@ impl<'a> Exec<'a> {
     fn dep(u: &Unit, name: &str) -> Option<usize> { u.deps.iter().find(|d| d.0 == name).map(|d| d.1) }
     fn links(&self, i: usize) -> bool {
         let k = &self.g.units[i].key;
-        k.mode == Mode::Build && self.g.pkgs[k.pkg].manifest.targets[k.target].crate_types.iter().any(|t| t != "lib" && t != "rlib")
+        k.mode == Mode::Test || k.mode == Mode::Build && self.g.pkgs[k.pkg].manifest.targets[k.target].crate_types.iter().any(|t| t != "lib" && t != "rlib")
     }
 
     pub fn new(g: &'a Graph, set: &'a Settings) -> Result<Self> {
@@ -145,6 +147,43 @@ impl<'a> Exec<'a> {
 
     /// The last line. Only once everything is in place, so its time is the real one.
     pub fn finish(&self, ok: bool) { let s = self.state.lock().unwrap(); self.ui.finish(ok, s.built, s.reused) }
+
+    pub fn program_dir(&self) -> PathBuf { self.target_dir().join(if self.set.release { "release" } else { "debug" }) }
+
+    /// Other tools know by this that everything in there can be made again.
+    pub fn tag(&self) { let p = self.target_dir().join("CACHEDIR.TAG"); if !p.exists() { let _ = fs::create_dir_all(self.target_dir()).and_then(|_| fs::write(p, "Signature: 8a477f597d28d172789f06886806bc55\n# Made by ruv.\n")); } }
+
+    /// Everything there is to run, after building it.
+    pub fn tests(&self) -> Vec<Test> {
+        let s = self.state.lock().unwrap();
+        let native = |i: usize| -> Vec<String> { self.closure[i].iter().copied().chain([i]).filter_map(|c| Self::dep(&self.g.units[c], "build_script_run")).filter_map(|r| s.out[r].as_ref()).flat_map(|o| &o.script.search).map(|l| l.split_once('=').map_or(l.as_str(), |x| x.1).to_owned()).collect() };
+        self.g.roots.iter().filter_map(|&i| {
+            let u = &self.g.units[i];
+            let (p, o) = (&self.g.pkgs[u.key.pkg], s.out[i].as_ref()?);
+            let t = &p.manifest.targets[u.key.target];
+            let env = || { let mut e = self.package_env(u); e.extend(native(i).into_iter().map(|l| ("+LIB".to_owned(), l))); if let Some(r) = Self::dep(u, "build_script_run") { let x = &s.out[r].as_ref().unwrap().script; e.extend(x.envs.iter().cloned()); if let Some(d) = &x.dir { e.push(("OUT_DIR".into(), d.display().to_string())) } } e };
+            if u.key.mode == Mode::Test {
+                let programs: String = if t.kind == "test" { self.g.roots.iter().filter(|r| self.g.units[**r].key.pkg == u.key.pkg && self.kind(**r) == "bin" && self.g.units[**r].key.mode == Mode::Build).filter_map(|r| Some(s.out[*r].as_ref()?.id.clone())).collect() } else { String::new() };
+                return Some(Test { name: if t.kind == "lib" || t.kind == "proc-macro" { p.manifest.name.clone() } else { format!("{} {}", p.manifest.name, match t.kind { "bin" if t.name == p.manifest.name => "(program)", _ => &t.name }) }, id: o.id.clone() + &programs, program: Some(o.lib.clone()?), harness: t.harness, dir: p.manifest.dir.clone(), env: env(), doc: vec![] }) }
+            if u.key.mode != Mode::Build || t.kind != "lib" || !t.doctest { return None }
+            let mut a: Vec<String> = vec!["--test".into(), t.src.display().to_string(), "--crate-name".into(), crate_name(&t.name), format!("--edition={}", t.edition), "--test-run-directory".into(), p.manifest.dir.display().to_string()];
+            for f in &u.key.features { a.extend(["--cfg".into(), format!("feature=\"{f}\"")]) }
+            if let Some(r) = Self::dep(u, "build_script_run") { let x = &s.out[r].as_ref()?.script; for c in &x.cfgs { a.extend(["--cfg".into(), c.clone()]) } }
+            // Of the flags only those that say what the code is, the rest is for making programs.
+            let mut f = self.set.flags.iter();
+            while let Some(x) = f.next() { if x == "--cfg" && let Some(v) = f.next() { a.extend([x.clone(), v.clone()]) } }
+            for d in self.closure[i].iter().copied().chain([i]) { a.extend(["-L".into(), format!("dependency={}", store::dir(&s.out[d].as_ref()?.id).display())]) }
+            for l in native(i) { a.extend(["-L".into(), format!("native={l}")]) }
+            // It can use what its tests can.
+            for (n, d) in Self::libs(u).map(|x| (x.0.clone(), x.1)).chain([(crate_name(&t.name), i)]).chain(self.g.units.iter().filter(|x| x.key.pkg == u.key.pkg && x.key.mode == Mode::Test).flat_map(|x| Self::libs(x).map(|x| (x.0.clone(), x.1)))).collect::<BTreeMap<_, _>>() {
+                a.extend(["--extern".into(), format!("{n}={}", s.out[d].as_ref()?.lib.as_ref()?.display())]);
+                a.extend(["-L".into(), format!("dependency={}", store::dir(&s.out[d].as_ref()?.id).display())]);
+                for c in &self.closure[d] { a.extend(["-L".into(), format!("dependency={}", store::dir(&s.out[*c].as_ref()?.id).display())]) }
+            }
+            if let Some(l) = &self.set.linker { a.extend(["-C".into(), format!("linker={l}")]) }
+            Some(Test { name: format!("{} docs", p.manifest.name), id: o.id.clone(), program: None, harness: true, dir: p.manifest.dir.clone(), env: env(), doc: a })
+        }).collect()
+    }
 
     /// Puts the programs in `target/ruv/`. They are links into the store, not copies.
     pub fn place(&self) -> Result<Vec<PathBuf>> {
@@ -285,23 +324,29 @@ impl<'a> Exec<'a> {
         let u = &self.g.units[i];
         let (k, p) = (&u.key, &self.g.pkgs[u.key.pkg]);
         let (m, t) = (&p.manifest, &p.manifest.targets[k.target]);
-        let (name, ident, links, check) = (crate_name(&t.name), &self.idents[i], self.links(i), k.mode == Mode::Check);
+        let (name, ident, links, check) = (crate_name(&t.name), &self.idents[i], self.links(i), matches!(k.mode, Mode::Check | Mode::CheckTest));
         let clippy = self.set.clippy.as_ref().filter(|_| p.member && check);
         let (cwd, src) = match t.src.strip_prefix(&self.g.ws_root) { Ok(s) if p.source.is_none() => (&self.g.ws_root, s.to_owned()), _ => (&m.dir, t.src.clone()) };
 
         let mut a: Vec<String> = vec!["--crate-name".into(), name.clone(), format!("--edition={}", t.edition), src.display().to_string()];
-        for c in &t.crate_types { a.extend(["--crate-type".into(), c.clone()]) }
+        let tested = matches!(k.mode, Mode::Test | Mode::CheckTest);
+        if tested && t.harness { a.push("--test".into()) } else if tested { a.extend(["--crate-type", "bin", "--cfg", "test"].map(String::from)) } else { for c in &t.crate_types { a.extend(["--crate-type".into(), c.clone()]) } }
         a.extend(self.profile_args(i));
         for f in &k.features { a.extend(["--cfg".into(), format!("feature=\"{f}\"")]) }
         a.extend(["--check-cfg".into(), "cfg(docsrs,test)".into(), "--check-cfg".into(), format!("cfg(feature, values({}))", m.features.keys().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", "))]);
         a.extend(["-C".into(), format!("metadata={ident}"), "-C".into(), format!("extra-filename=-{ident}")]);
         if let Some(l) = self.set.linker.as_ref().filter(|_| links) { a.extend(["-C".into(), format!("linker={l}")]) }
         if p.source.is_some() { a.extend(["--cap-lints".into(), "allow".into()]) } else { a.extend(m.lints.iter().cloned()) }
-        if t.kind == "proc-macro" { a.extend(["--extern".into(), "proc_macro".into()]); if !check { a.extend(["-C".into(), "prefer-dynamic".into()]) } }
+        if t.kind == "proc-macro" { a.extend(["--extern".into(), "proc_macro".into()]); if !check && !tested { a.extend(["-C".into(), "prefer-dynamic".into()]) } }
 
         let mut envs = self.package_env(u);
         envs.push(("CARGO_CRATE_NAME".into(), name.clone()));
         if matches!(t.kind, "bin" | "example") { envs.push(("CARGO_BIN_NAME".into(), t.name.clone())) }
+        if matches!(t.kind, "test" | "bench") {
+            let dir = self.program_dir();
+            for b in m.targets.iter().filter(|b| b.kind == "bin") { envs.push((format!("CARGO_BIN_EXE_{}", b.name), dir.join(&b.name).display().to_string())) }
+            envs.push(("CARGO_TARGET_TMPDIR".into(), self.target_dir().join("tmp").display().to_string()));
+        }
         if self.g.roots.contains(&i) { envs.push(("CARGO_PRIMARY_PACKAGE".into(), "1".into())) }
         let mut inputs = vec![];
         if let Some(d) = Self::dep(u, "build_script_run") {
@@ -318,7 +363,7 @@ impl<'a> Exec<'a> {
         a.extend(self.set.flags.iter().cloned());
         if let Some(c) = clippy { envs.push(("CLIPPY_ARGS".into(), c.iter().map(|x| format!("{x}__CLIPPY_HACKERY__")).collect())) }
 
-        let prelink = self.set.prelink && links && matches!(t.kind, "bin" | "example") && k.profile.lto == "false";
+        let prelink = self.set.prelink && links && (tested || matches!(t.kind, "bin" | "example")) && k.profile.lto == "false";
         inputs.insert(0, ("the compiler".into(), format!("{} {}", self.g.tool.version, clippy.is_some())));
         inputs.push(("its flags or features".into(), format!("{a:?} {cwd:?} {check}")));
         inputs.push(("its package details".into(), format!("{envs:?}")));
@@ -369,7 +414,7 @@ impl<'a> Exec<'a> {
         c.args(&a).current_dir(cwd).envs(envs.iter().map(|(k, v)| (k, v))).arg("--out-dir").arg(&work);
         // The default name on purpose: a path in --emit counts as a changed setting, which costs all incremental work.
         let deps_file = dir.join(format!("{name}-{ident}.d"));
-        c.arg(format!("--emit=dep-info{}{}", if t.kind == "lib" || check { ",metadata" } else { "" }, if check { "" } else { ",link" }));
+        c.arg(format!("--emit=dep-info{}{}", if (t.kind == "lib" && !tested) || check { ",metadata" } else { "" }, if check { "" } else { ",link" }));
         c.args(["--error-format=json", "--json=diagnostic-rendered-ansi,artifacts,future-incompat"]);
         if k.profile.incremental { c.arg("-C").arg(format!("incremental={}", inc.join("state").display())); }
         // The same goes for dependencies that change often: they are linked into a fixed folder.
@@ -458,7 +503,7 @@ impl<'a> Exec<'a> {
         // Kept, reading big files again on every build adds up. By content, so making the same thing twice changes nothing.
         let kept = |name: &str, p: &Path| -> Result<String> { match fs::read_to_string(dir.join(name)) { Ok(s) => Ok(s), Err(_) => { let h = hash_file(p).context("a part of the build is gone")?; fs::write(dir.join(name), &h)?; Ok(h) } } };
         // Nothing depends on a program, and it's big.
-        let last = matches!(t.kind, "bin" | "example");
+        let last = matches!(t.kind, "bin" | "example") || k.mode == Mode::Test;
         // While it's still being made there's no code yet, and nobody who links asks before there is.
         let whole = match &lib { Some(p) if !last && dir.join("ok").exists() => kept("whole", p)?, _ => id.to_owned() };
         let face = match (&rmeta, &lib) { (Some(p), _) => kept("face", p)?, (None, Some(_)) => whole.clone(), _ => id.to_owned() };

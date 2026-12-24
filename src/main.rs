@@ -14,6 +14,7 @@ mod resolve;
 mod shape;
 mod store;
 mod swap;
+mod test;
 mod ui;
 mod util;
 
@@ -27,6 +28,9 @@ ruv add NAME[@VERSION][+FEATURE]    adds crates, and compiles them in the backgr
         [--dev] [--build] [--optional] [--no-default-features] [-p PACKAGE] [--no-build]
 ruv remove NAME                     and takes them out again
 ruv update [--dry-run]               newest versions that fit, into Cargo.lock
+ruv test [NAME] [--lib] [--doc] [--test FILE] [-- ARGS]
+                                    runs all tests, or those with NAME in their name
+ruv test changed                    only those that changed since they passed
 ruv clean old                       deletes this project's old builds, keeps the latest
 ruv clean full                      deletes all builds of this project and its programs, keeps dependencies
 ruv nuke                            deletes everything ruv ever built, for every project. It asks first
@@ -84,6 +88,10 @@ fn real() -> Result<i32> {
             "--all-features" => o.all_features = true,
             "--no-default-features" => o.no_default = true,
             "--check" => o.check = true,
+            "--all-targets" => o.all_targets = true,
+            "--tests" if verb == "plan" => o.test = true,
+            "--lib" | "--doc" => o.only = Some(k[2..].to_owned()),
+            "--test" => o.only = Some(format!("test={}", val()?)),
             "--quiet" | "-q" => quiet = true,
             "--dry-run" => dry = true,
             "--keep" => keep = true,
@@ -91,13 +99,14 @@ fn real() -> Result<i32> {
             "--build" | "-B" => for_build = true,
             "--optional" => optional = true,
             "--no-build" => later = true,
-            _ if !k.starts_with('-') && matches!(verb.as_str(), "add" | "remove") => names.push(a),
+            _ if !k.starts_with('-') && matches!(verb.as_str(), "add" | "remove" | "test") => names.push(a),
             _ if !k.starts_with('-') && matches!(verb.as_str(), "why" | "clean" | "run") || (verb == "daemon" && name.is_none()) => name = Some(a),
             _ if verb == "daemon" && name.as_deref() == Some("watch") => { daemon::watch(std::path::Path::new(&a))?; return Ok(0) },
             _ => bail!("ruv doesn't know `{a}`\n{HELP}"),
         }
     }
-    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon" | "update" | "add" | "remove") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
+    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon" | "update" | "add" | "remove" | "test") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
+    o.test |= verb == "test";
     o.check |= verb == "check" || verb == "clippy";
     let cwd = env::current_dir()?;
     if verb == "nuke" { clean::nuke(&ui::Ui::new(&cwd, false, false, clock))?; return Ok(0) }
@@ -194,8 +203,18 @@ fn real() -> Result<i32> {
     };
     if !ok { e.finish(false); note(); return Ok(101) }
     mark("built");
+    e.tag();
     let programs = e.place()?;
     e.finish(true);
+    if verb == "test" {
+        let changed = names.first().is_some_and(|n| n == "changed");
+        if changed { names.remove(0); }
+        let _ = std::fs::create_dir_all(e.target_dir().join("tmp"));
+        let ok = test::all(e.tests(), &test::Settings { changed, filter: names, args: rest, sysroot: g.tool.sysroot.clone() }, &ui::Ui::new(&g.ws_root, quiet, false, std::time::Instant::now()))?;
+        util::save_hashes();
+        store::trim()?;
+        return Ok(if ok { 0 } else { 101 })
+    }
     note();
     mark("placed");
     util::save_hashes();

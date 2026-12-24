@@ -63,7 +63,7 @@ fn ask(q: &str) -> Result<String> {
 }
 
 /// All that ruv keeps, by name: `RUV_HOME` may point anywhere, so never just the folder itself.
-const KEPT: [&str; 16] = ["known", "index", "hashes", "scripts", "prelinked", "daemon", "busy", "store", "records", "last", "inc", "plans", "toolchains", "locks", "times", "trimmed"];
+const KEPT: [&str; 17] = ["passed", "known", "index", "hashes", "scripts", "prelinked", "daemon", "busy", "store", "records", "last", "inc", "plans", "toolchains", "locks", "times", "trimmed"];
 
 pub fn nuke(ui: &Ui) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() { bail!("nuke only works by hand, in a terminal") }
