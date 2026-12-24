@@ -566,7 +566,7 @@ impl<'a> Exec<'a> {
         }
         // Shaped like cargo's `target/debug`: scripts walk up from OUT_DIR to put files next to the program. See `place`.
         let out = Path::new("run/build").join(format!("{}-{}", m.name, self.idents[i])).join("out");
-        let inputs = vec![("ruv's folder layout".to_owned(), "2".to_owned()), ("its build script".to_owned(), exe.face.clone()), ("what its build script is told".to_owned(), format!("{e:?}"))];
+        let inputs = vec![("ruv's folder layout".to_owned(), if p.source.is_some() { "2" } else { "3" }.to_owned()), ("its build script".to_owned(), exe.face.clone()), ("what its build script is told".to_owned(), format!("{e:?}"))];
         let set: HashMap<String, String> = e.iter().cloned().collect();
         let (base, hit) = self.lookup(i, &inputs, &set, None)?;
         let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set, None); (Some(l), again.or(hit)) };
@@ -616,7 +616,9 @@ impl<'a> Exec<'a> {
             Some(l) => { fs::remove_dir_all(&dir)?; load(&l, &text.replace(&dir.display().to_string(), &store::dir(&l).display().to_string())) }
             _ => { write_atomic(&last, id.as_bytes())?; o }
         };
-        store::record(&base, &o.id, &files, &o.script.watch, &set, start, None)?;
+        // It may name a file that isn't there and read another one. Then nothing tells when to run it again, so it's always, as
+        // cargo does. What it makes is compared above, so nothing else is made again for it. Crates from a registry can't change.
+        if p.source.is_some() || files.iter().all(|f| f.exists()) { store::record(&base, &o.id, &files, &o.script.watch, &set, start, None)?; }
         self.state.lock().unwrap().times.insert(self.idents[i].clone(), clock.elapsed().as_secs_f64());
         Ok(Some(o))
     }
