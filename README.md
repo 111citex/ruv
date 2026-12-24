@@ -47,7 +47,7 @@ rustc does nearly all the work in a first build, and ruv uses the same rustc. ru
 You need Linux on x86-64 and a recent stable Rust from [rustup](https://rustup.rs). [mold](https://github.com/rui314/mold) and clang are optional, but edits link faster with them.
 
 ```sh
-cargo install --git https://github.com/111citex/ruv
+cargo install ruv
 ```
 
 Then use it in any Rust project:

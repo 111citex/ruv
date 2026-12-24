@@ -141,7 +141,6 @@ pub fn run(project: &Path, args: &[String], build: &dyn Fn(bool) -> Result<Optio
                 None => ui.alert("Not swapped, it doesn't compile"),
                 Some(b) => {
                     let v = load(&b)?;
-                    built = b;
                     let files: Vec<_> = assets(&began, &v.sources).into_iter().map(|p| { let s = v.sources.get(&p).cloned(); (p, s) }).collect();
                     if !files.is_empty() && files != told {
                         ui.alert(&format!("{} is only read at the start. Press r to restart with it", files.iter().take(3).filter_map(|f| f.0.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ")));
