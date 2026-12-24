@@ -129,3 +129,9 @@ pub fn busy(alone: bool) -> Result<Option<Lock>> {
     let how = if alone { libc::LOCK_EX } else { libc::LOCK_SH };
     Ok((unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) } == 0).then_some(Lock(f)))
 }
+
+/// With `RUV_TIMES` set: when things happen, for finding what's slow.
+pub fn mark(what: &str) {
+    static T: OnceLock<Option<std::time::Instant>> = OnceLock::new();
+    if let Some(t) = T.get_or_init(|| env::var_os("RUV_TIMES").map(|_| std::time::Instant::now())) { eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0) }
+}

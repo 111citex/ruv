@@ -7,14 +7,14 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap}, env, fs, io::{BufRead, Buf
 pub struct Settings { pub flags: Vec<String>, pub linker: Option<String>, pub json: bool, pub clippy: Option<Vec<String>>, pub release: bool, pub quiet: bool, pub start: Instant, pub prelink: bool, /** Keep what programs are made of, to replace parts while they run. */ pub hot: bool }
 
 /// A finished unit, or one whose metadata is ready while its code is still being made.
-#[derive(Clone, Default)]
-struct Out { id: String, /** What dependents see of it, by content. */ face: String, /** All of it, for linking. */ whole: String, rmeta: Option<PathBuf>, lib: Option<PathBuf>, script: Script }
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Out { id: String, /** Variables from outside that went into it. */ vars: Vec<(String, Option<String>)>, /** What dependents see of it, by content. */ face: String, /** All of it, for linking. */ whole: String, rmeta: Option<PathBuf>, lib: Option<PathBuf>, script: Script }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Script { dir: Option<PathBuf>, cfgs: Vec<String>, checks: Vec<String>, envs: Vec<(String, String)>, libs: Vec<String>, search: Vec<String>, args: Vec<(String, String)>, meta: Vec<(String, String)>, warnings: Vec<String>, errors: Vec<String>, files: Vec<String>, watch: Vec<String> }
 
 #[derive(Default)]
-struct State { out: Vec<Option<Out>>, done: Vec<bool>, failed: Vec<bool>, started: Vec<bool>, running: usize, reused: usize, built: usize, why: BTreeMap<String, String>, times: BTreeMap<String, f64>, error: Option<anyhow::Error> }
+struct State { out: Vec<Option<Out>>, done: Vec<bool>, failed: Vec<bool>, started: Vec<bool>, running: usize, reused: usize, built: usize, /** Those that will be the same as long as what they depend on is. */ fixed: Vec<bool>, why: BTreeMap<String, String>, times: BTreeMap<String, f64>, error: Option<anyhow::Error> }
 
 pub struct Exec<'a> { g: &'a Graph, set: &'a Settings, pub idents: Vec<String>, closure: Vec<Vec<usize>>, rank: Vec<f64>, state: Mutex<State>, wake: Condvar, jobs: jobserver::Client, rustc: PathBuf, pub ui: Ui, memory: u64 }
 
@@ -33,7 +33,7 @@ impl<'a> Exec<'a> {
         let n = g.units.len();
         let threads = std::thread::available_parallelism()?.get();
         let mut e = Exec { g, set, idents: vec![], closure: vec![], rank: vec![0.0; n], wake: Condvar::new(), jobs: jobserver::Client::new(threads)?, rustc: g.tool.sysroot.join("bin/rustc"), memory: hot::limit(&g.ws_root), ui: Ui::new(&g.ws_root, set.quiet, set.json, set.start),
-            state: Mutex::new(State { out: vec![None; n], done: vec![false; n], failed: vec![false; n], started: vec![false; n], ..Default::default() }) };
+            state: Mutex::new(State { out: vec![None; n], done: vec![false; n], failed: vec![false; n], started: vec![false; n], fixed: vec![false; n], ..Default::default() }) };
         // Dependencies come first in `units`, so one pass is enough.
         for u in &g.units {
             let (k, p) = (&u.key, &g.pkgs[u.key.pkg]);
@@ -58,10 +58,30 @@ impl<'a> Exec<'a> {
         u.deps.iter().all(|d| s.done[d.1] || (!whole && u.key.mode != Mode::RunScript && s.out[d.1].is_some())) && (!whole || self.closure[i].iter().all(|d| s.done[*d]))
     }
 
+    fn known_file(&self) -> PathBuf { root().join("known").join(hash(&format!("2 {:?} {} {}", self.idents, self.set.release, self.set.linker.as_deref().unwrap_or_default()))) }
+
+    /// Crates from a registry can't change. If all that one depends on is as it was, so is what came of it, and there's
+    /// no need to look at its inputs again.
+    fn recall(&self) -> Vec<Option<Out>> {
+        let old: Vec<Option<Out>> = fs::read(self.known_file()).ok().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
+        if old.len() != self.g.units.len() { return vec![] }
+        let mut s = self.state.lock().unwrap();
+        for (i, o) in old.iter().enumerate() {
+            let Some(o) = o else { continue };
+            // Everything it's made from comes before it.
+            if !self.g.units[i].deps.iter().map(|d| d.1).chain(self.closure[i].iter().copied()).all(|d| s.fixed[d]) || !store::same_vars(&o.vars) || !store::touch(&o.id) { continue }
+            (s.started[i], s.done[i], s.fixed[i], s.out[i]) = (true, true, true, Some(o.clone()));
+            s.reused += 1;
+        }
+        old
+    }
+
     /// True if everything worked.
     pub fn run(&self) -> Result<bool> {
         let n = self.g.units.len();
         let stop = AtomicBool::new(false);
+        let old = self.recall();
+        mark(&format!("recalled {} of {}", self.state.lock().unwrap().reused, self.g.units.len()));
         std::thread::scope(|scope| {
             let painter = scope.spawn(|| while !stop.load(Ordering::Relaxed) { std::thread::park_timeout(self.ui.frame()); self.ui.tick() });
             let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |x| x.get())).map(|_| {
@@ -74,8 +94,12 @@ impl<'a> Exec<'a> {
                         let Some(i) = next else { s = self.wake.wait(s).unwrap(); continue };
                         s.started[i] = true;
                         drop(s);
-                        let r = self.unit(i);
+                        // The others would wait for it forever.
+                        let mut r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.unit(i))).unwrap_or_else(|_| Err(anyhow::anyhow!("ruv itself failed on {}", self.g.pkgs[self.g.units[i].key.pkg].manifest.name)));
+                        // Those that read files or variables of the system have to be looked at each time.
+                        let fixed = self.g.pkgs[self.g.units[i].key.pkg].source.is_some() && match &mut r { Ok(Some(o)) => store::steady(&o.id).map(|v| o.vars = v).is_some(), _ => false };
                         s = self.state.lock().unwrap();
+                        s.fixed[i] = fixed && self.g.units[i].deps.iter().map(|d| d.1).chain(self.closure[i].iter().copied()).all(|d| s.fixed[d]);
                         match r {
                             Ok(Some(o)) => { s.out[i] = Some(o); s.done[i] = true }
                             Ok(None) => s.failed[i] = true,
@@ -89,6 +113,7 @@ impl<'a> Exec<'a> {
             stop.store(true, Ordering::Relaxed);
             painter.thread().unpark();
         });
+        mark("all done");
         let mut s = self.state.lock().unwrap();
         if let Some(e) = s.error.take() { self.ui.finish(false, s.built, s.reused); return Err(e) }
         let ok = !s.failed.iter().any(|x| *x);
@@ -98,7 +123,12 @@ impl<'a> Exec<'a> {
             write_atomic(&root().join("times"), t.to_string().as_bytes())?;
             write_atomic(&self.target_dir().join("why.json"), json!(s.why).to_string().as_bytes())?;
         }
-        if self.set.json { println!("{}", json!({"reason": "build-finished", "success": ok})) }
+        if ok {
+            let new: Vec<Option<Out>> = s.out.iter().zip(&s.fixed).map(|(o, f)| o.clone().filter(|_| *f)).collect();
+            let same = old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.as_ref().map(|a| (&a.id, &a.vars)) == b.as_ref().map(|b| (&b.id, &b.vars)));
+            if !same { write_atomic(&self.known_file(), &postcard::to_stdvec(&new)?)? }
+        }
+        if self.set.json { say(&json!({"reason": "build-finished", "success": ok})) }
         Ok(ok)
     }
 
@@ -322,6 +352,7 @@ impl<'a> Exec<'a> {
         // Only the project's own: what it depends on is edited elsewhere.
         let mine = p.source.is_none() && m.dir.starts_with(&self.g.ws_root);
         let hot = mine && k.profile.incremental && hot::fits(ident, self.memory);
+        mark("place found");
         let id = format!("{}{}", if hot { "m" } else { "" }, hash(&format!("{base} {:?} {}", SystemTime::now(), std::process::id())));
         let dir = store::dir(&id);
         fs::create_dir_all(&dir)?;
@@ -368,6 +399,7 @@ impl<'a> Exec<'a> {
 
         if let Some(f) = env::var_os("RUV_COMMANDS") { writeln!(fs::File::options().create(true).append(true).open(f)?, "cd {:?} && {c:?}", cwd)? }
         let (start, clock) = (SystemTime::now(), Instant::now());
+        mark("compiler starts");
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().with_context(|| format!("running {c:?}"))?;
         let mut messages = String::new();
         for l in BufReader::new(child.stderr.take().unwrap()).lines() {
@@ -387,6 +419,7 @@ impl<'a> Exec<'a> {
             messages += &l; messages.push('\n');
         }
         let status = child.wait()?;
+        mark("compiler ended");
         if env::var_os("RUV_TIMES").is_some() { self.ui.print(&format!("  rustc on {name}: {:.0?}", clock.elapsed())) }
         self.ui.end(i, status.success(), t.kind != "custom-build");
         if !status.success() {
@@ -409,7 +442,9 @@ impl<'a> Exec<'a> {
         let (files, vars) = read_deps(&deps_file, cwd, p.source.is_some())?;
         store::record(&base, &id, &files, &vars, &set, start)?;
         self.state.lock().unwrap().times.insert(ident.clone(), clock.elapsed().as_secs_f64());
+        mark("recorded");
         if hot { hot::tidy(ident) }
+        mark("tidied");
         Ok(Some(o))
     }
 
@@ -427,7 +462,7 @@ impl<'a> Exec<'a> {
         // While it's still being made there's no code yet, and nobody who links asks before there is.
         let whole = match &lib { Some(p) if !last && dir.join("ok").exists() => kept("whole", p)?, _ => id.to_owned() };
         let face = match (&rmeta, &lib) { (Some(p), _) => kept("face", p)?, (None, Some(_)) => whole.clone(), _ => id.to_owned() };
-        Ok(Out { id: id.into(), face, whole, rmeta, lib, script: Script::default() })
+        Ok(Out { id: id.into(), vars: vec![], face, whole, rmeta, lib, script: Script::default() })
     }
 
     fn message(&self, i: usize, v: &Value) -> Result<()> {
@@ -439,7 +474,7 @@ impl<'a> Exec<'a> {
             let t = &m.targets[k.target];
             let mut v = v.clone();
             v["rendered"] = json!(plain(text));
-            println!("{}", json!({"reason": "compiler-message", "package_id": format!("path+file://{}#{}@{}", m.dir.display(), m.name, m.version), "manifest_path": m.dir.join("Cargo.toml"),
+            say(&json!({"reason": "compiler-message", "package_id": format!("path+file://{}#{}@{}", m.dir.display(), m.name, m.version), "manifest_path": m.dir.join("Cargo.toml"),
                 "target": {"kind": [t.kind], "crate_types": t.crate_types, "name": t.name, "src_path": t.src, "edition": t.edition, "doc": true, "doctest": false, "test": true}, "message": v}));
         } else {
             if self.ui.colored() { self.ui.print(text) } else { self.ui.print(&plain(text)) }
@@ -533,6 +568,9 @@ impl<'a> Exec<'a> {
         if p.source.is_none() { for w in &s.warnings { self.ui.print(&format!("warning: {} {}: {w}", p.manifest.name, p.manifest.version)) } }
     }
 }
+
+/// For editors. If nobody reads it anymore, that's no reason to stop.
+fn say(v: &Value) { let _ = writeln!(std::io::stdout().lock(), "{v}"); }
 
 struct Slot<'a>(&'a Exec<'a>, #[allow(dead_code)] jobserver::Acquired);
 impl Drop for Slot<'_> { fn drop(&mut self) { if let Ok(mut s) = self.0.state.lock() { s.running -= 1 } } }

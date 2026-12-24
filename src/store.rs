@@ -17,6 +17,27 @@ fn var(k: &str, set: &HashMap<String, String>) -> Value {
     set.get(k).cloned().or_else(|| env::var(k).ok()).map_or(Value::Null, Value::from)
 }
 
+/// Marks it as used, if it's there. Writing that down once an hour is enough.
+pub fn touch(id: &str) -> bool {
+    let p = dir(id).join("ok");
+    let Ok(m) = fs::metadata(&p) else { return false };
+    if m.modified().is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(1800)) { let _ = fs::File::options().write(true).open(p).and_then(|f| f.set_modified(SystemTime::now())); }
+    true
+}
+
+/// The outside variables that went into it, if there was nothing else from outside: no files but a registry's.
+pub fn steady(id: &str) -> Option<Vec<(String, Option<String>)>> { serde_json::from_slice(&fs::read(dir(id).join("steady2")).ok()?).ok() }
+
+pub fn same_vars(v: &[(String, Option<String>)]) -> bool { v.iter().all(|(k, x)| env::var(k).ok() == *x) }
+
+fn note_steady<'a>(id: &str, files: impl Iterator<Item = &'a Path>, vars: impl Iterator<Item = &'a str>, set: &HashMap<String, String>) {
+    let home = crate::config::cargo_home().join("registry");
+    let (mut files, p) = (files, dir(id).join("steady2"));
+    if p.exists() || !files.all(|f| f.starts_with(&home)) { return }
+    let v: Vec<(String, Option<String>)> = vars.filter(|k| !set.contains_key(*k)).map(|k| (k.to_owned(), env::var(k).ok())).collect();
+    let _ = write_atomic(&p, json!(v).to_string().as_bytes());
+}
+
 /// The id of a match, or the first thing that differs from the newest record.
 pub fn find(base: &str, set: &HashMap<String, String>) -> Result<String, Option<String>> {
     let Some(v) = read_json(&root().join("records").join(base)) else { return Err(None) };
@@ -32,7 +53,8 @@ pub fn find(base: &str, set: &HashMap<String, String>) -> Result<String, Option<
         if let Some(f) = file { why.get_or_insert(format!("{} changed", f[0].as_str().unwrap_or_default())); continue }
         let e = r["envs"].as_array().into_iter().flatten().find(|e| var(e[0].as_str().unwrap_or_default(), set) != e[1]);
         if let Some(e) = e { why.get_or_insert(format!("the variable {} changed", e[0].as_str().unwrap_or_default())); continue }
-        let _ = fs::File::options().write(true).open(dir(id).join("ok")).and_then(|f| f.set_modified(SystemTime::now()));
+        touch(id);
+        note_steady(id, r["files"].as_array().into_iter().flatten().filter_map(|f| f[0].as_str().map(Path::new)), r["envs"].as_array().into_iter().flatten().filter_map(|e| e[0].as_str()), set);
         return Ok(id.to_owned())
     }
     Err(why)
@@ -40,6 +62,7 @@ pub fn find(base: &str, set: &HashMap<String, String>) -> Result<String, Option<
 
 /// `files` that changed after `start` may not be what was read, so then nothing is recorded.
 pub fn record(base: &str, id: &str, files: &[PathBuf], envs: &[String], set: &HashMap<String, String>, start: SystemTime) -> Result<()> {
+    note_steady(id, files.iter().map(|f| f.as_path()), envs.iter().map(String::as_str), set);
     if files.iter().any(|f| fs::metadata(f).and_then(|m| m.modified()).is_ok_and(|m| m >= start)) { return Ok(()) }
     let r = json!({"id": id, "files": files.iter().map(|f| json!([f, hash_path(f)])).collect::<Vec<_>>(),
         "envs": envs.iter().map(|k| json!([k, var(k, set)])).collect::<Vec<_>>()});

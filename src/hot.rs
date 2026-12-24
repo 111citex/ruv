@@ -36,7 +36,14 @@ pub fn fits(ident: &str, limit: u64) -> bool {
     let (Some(p), work) = (place(), root().join("inc").join(ident)) else { return false };
     if limit == 0 || !work.join("state").is_dir() { return false }
     let need = if work.is_symlink() { 0 } else { store::size(&work) } + (64 << 20);
-    store::size(p) + need < limit && available_ram() > need + (2 << 30)
+    // Measuring takes a while. It hardly changes from one edit to the next, and the limit isn't that exact.
+    let file = p.join("size");
+    let used = fs::metadata(&file).and_then(|m| m.modified()).ok().filter(|t| t.elapsed().unwrap_or_default().as_secs() < 30).and_then(|_| fs::read_to_string(&file).ok()?.parse().ok()).unwrap_or_else(|| {
+        let n = store::size(p);
+        let _ = fs::write(&file, n.to_string());
+        n
+    });
+    used + need < limit && available_ram() > need + (2 << 30)
 }
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {

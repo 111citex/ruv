@@ -103,7 +103,8 @@ fn real() -> Result<i32> {
     if verb == "nuke" { clean::nuke(&ui::Ui::new(&cwd, false, false, clock))?; return Ok(0) }
     let full = name.as_deref() == Some("full");
     if verb == "clean" && !full && name.as_deref() != Some("old") { bail!("clean what? `ruv clean old` keeps the latest build, `ruv clean full` keeps only dependencies") }
-    let mark = |what: &str| if env::var_os("RUV_TIMES").is_some() { eprintln!("  {what}: at {:.0?}", clock.elapsed()) };
+    let mark = util::mark;
+    mark("started");
     if verb == "daemon" {
         let here = cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()).context("there's no Cargo.toml here or above")?;
         let (ws, _) = manifest::workspace(here)?;
@@ -114,6 +115,7 @@ fn real() -> Result<i32> {
     }
     let config = config::load(&cwd)?;
     let plain = graph::toolchain(&[])?;
+    mark("toolchain");
     let (flags, linker) = flags(&config, &plain.host, &plain.cfg)?;
     if verb == "add" || verb == "remove" {
         let how = add::How { dev, build: for_build, optional, no_default: o.no_default, features: o.features.clone(), package: o.packages.first().cloned(), later };
@@ -173,7 +175,9 @@ fn real() -> Result<i32> {
         return Ok(0)
     }
     let set = exec::Settings { flags, linker, json, quiet, start: clock, prelink: config::ours(&g.ws_root).get("prelink").and_then(|p| p.get(if o.release { "release" } else { "dev" })).and_then(|x| x.as_bool()).unwrap_or(!o.release), release: o.release, hot: false, clippy: (verb == "clippy").then(|| rest.clone()) };
+    mark("settings");
     let e = exec::Exec::new(&g, &set)?;
+    mark("identities");
     if verb == "why" {
         let v = util::read_json(&e.target_dir().join("why.json")).context("nothing was built here yet")?;
         for (k, w) in v.as_object().into_iter().flatten() { if name.as_ref().is_none_or(|n| k.split(' ').next() == Some(n)) { println!("{k}: {}", w.as_str().unwrap_or_default()) } }

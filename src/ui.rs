@@ -162,14 +162,14 @@ impl Ui {
         s.done += 1;
         if self.quiet || (ok && (!keep || !self.look.finished)) { return }
         let l = self.line(&r, Some(ok)) + "\n";
-        if self.live { self.draw(&mut s, &l, true) } else { eprint!("{l}") }
+        if self.live { self.draw(&mut s, &l, true) } else { let _ = write!(std::io::stderr(), "{l}"); }
     }
 
     /// Anything else, like warnings, above the moving part.
     pub fn print(&self, text: &str) {
         let nl = if text.ends_with('\n') { "" } else { "\n" };
         let mut s = self.state.lock().unwrap();
-        if self.live { self.draw(&mut s, &format!("{text}{nl}"), true) } else { eprint!("{text}{nl}") }
+        if self.live { self.draw(&mut s, &format!("{text}{nl}"), true) } else { let _ = write!(std::io::stderr(), "{text}{nl}"); }
     }
 
     pub fn colored(&self) -> bool { self.depth != Depth::None }
@@ -203,7 +203,7 @@ impl Ui {
         let l = &self.look;
         let text = format!("{} {} {} {}\n", self.paint(if ok { &l.done } else { &l.failed }, if ok { l.ok } else { l.error }), if ok { "Finished" } else { "Failed" },
             self.paint(&format!("{built} built, {reused} reused"), l.dim), self.paint(&time(self.start.elapsed()), l.to));
-        if self.live { self.draw(&mut s, if self.quiet { "" } else { &text }, false) } else if !self.quiet { eprint!("{text}") }
+        if self.live { self.draw(&mut s, if self.quiet { "" } else { &text }, false) } else if !self.quiet { let _ = write!(std::io::stderr(), "{text}"); }
     }
 }
 

@@ -321,7 +321,19 @@ pub fn load(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> {
     // Something saved while it was being read may be half in the plan. Then it's not kept.
     let fresh = |p: &PathBuf| p.extension().is_none_or(|x| x != "rs") && fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t >= before);
     let mut s = Saved { stamps: paths.iter().map(|p| (p.clone(), stamp(p))).collect(), pkgs: g.graph.pkgs, units: g.graph.units, roots: g.graph.roots, ws_root: g.ws_root };
-    for p in &mut s.pkgs { p.manifest.deps.clear(); for f in p.manifest.features.values_mut() { f.clear() } }
+    let mut place = vec![None; s.pkgs.len()];
+    let mut used = vec![false; s.pkgs.len()];
+    for u in &s.units { used[u.key.pkg] = true }
+    let mut n = 0;
+    for (i, u) in used.iter().enumerate() { if *u { place[i] = Some(n); n += 1 } }
+    let mut it = used.iter();
+    s.pkgs.retain(|_| *it.next().unwrap());
+    for u in &mut s.units { u.key.pkg = place[u.key.pkg].unwrap() }
+    for p in &mut s.pkgs {
+        p.manifest.deps.clear();
+        for f in p.manifest.features.values_mut() { f.clear() }
+        p.manifest.package.retain(|k, _| matches!(k.as_str(), "authors" | "description" | "homepage" | "repository" | "license" | "license-file" | "rust-version" | "readme" | "links"));
+    }
     if !paths.iter().any(fresh) { write_atomic(&file, &postcard::to_stdvec(&s)?)? }
     Ok(Graph { pkgs: s.pkgs, units: s.units, roots: s.roots, ws_root: s.ws_root, tool: g.graph.tool, config: g.graph.config })
 }
