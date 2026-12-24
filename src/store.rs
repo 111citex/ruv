@@ -2,6 +2,7 @@
 //!
 //! `store/<id>/` holds one compile or build script run. `records/<base>` lists the ids made from the same
 //! command and dependencies, each with the files and variables it read: it is a match if all are still the same.
+//! Files of the project start with `./` there, so a copy of it in another folder can match too.
 use crate::util::*;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -38,21 +39,37 @@ fn note_steady<'a>(id: &str, files: impl Iterator<Item = &'a Path>, vars: impl I
     let _ = write_atomic(&p, json!(v).to_string().as_bytes());
 }
 
-/// The id of a match, or the first thing that differs from the newest record.
-pub fn find(base: &str, set: &HashMap<String, String>) -> Result<String, Option<String>> {
+/// Whether what was made in `from` says so somewhere. Then it only fits there. Looked up once, when another folder asks.
+fn bound(id: &str, from: &str) -> bool {
+    let mark = dir(id).join("bound");
+    if let Ok(s) = fs::read_to_string(&mark) { return s == "1" }
+    let real = Path::new(from).canonicalize().map(|p| p.display().to_string()).unwrap_or(from.into());
+    let b = fs::read_dir(dir(id)).into_iter().flatten().flatten().any(|e| {
+        let p = e.path();
+        // Lists of what was read and notes of our own aren't part of it.
+        p.is_file() && p.extension().is_none_or(|x| x != "d") && e.file_name() != "info" && (contains(&p, from.as_bytes()) || contains(&p, real.as_bytes()))
+    });
+    let _ = write_atomic(&mark, if b { b"1" } else { b"0" });
+    b
+}
+
+/// The id of a match, or the first thing that differs from the newest record. With `folder`, one made elsewhere is fine too.
+pub fn find(base: &str, set: &HashMap<String, String>, folder: Option<&Path>) -> Result<String, Option<String>> {
     let Some(v) = read_json(&root().join("records").join(base)) else { return Err(None) };
     let mut why = None;
     let mut seen = HashMap::new();
+    let at = |f: &str| match (f.strip_prefix("./"), folder) { (Some(r), Some(d)) => d.join(r), _ => PathBuf::from(f) };
     for r in v.as_array().into_iter().flatten().rev() {
         let id = r["id"].as_str().unwrap_or_default();
         if !dir(id).join("ok").exists() { why.get_or_insert("its build was cleared from the store".to_owned()); continue }
         let file = r["files"].as_array().into_iter().flatten().find(|f| {
-            let p = f[0].as_str().unwrap_or_default();
-            f[1].as_str() != Some(seen.entry(p.to_owned()).or_insert_with(|| hash_path(Path::new(p))))
+            let p = at(f[0].as_str().unwrap_or_default());
+            f[1].as_str() != Some(seen.entry(p.clone()).or_insert_with(|| hash_path(&p)))
         });
         if let Some(f) = file { why.get_or_insert(format!("{} changed", f[0].as_str().unwrap_or_default())); continue }
         let e = r["envs"].as_array().into_iter().flatten().find(|e| var(e[0].as_str().unwrap_or_default(), set) != e[1]);
         if let Some(e) = e { why.get_or_insert(format!("the variable {} changed", e[0].as_str().unwrap_or_default())); continue }
+        if let (Some(d), Some(from)) = (folder, r["from"].as_str()) && Path::new(from) != d && bound(id, from) { why.get_or_insert(format!("it was made for {from}")); continue }
         touch(id);
         note_steady(id, r["files"].as_array().into_iter().flatten().filter_map(|f| f[0].as_str().map(Path::new)), r["envs"].as_array().into_iter().flatten().filter_map(|e| e[0].as_str()), set);
         return Ok(id.to_owned())
@@ -61,16 +78,16 @@ pub fn find(base: &str, set: &HashMap<String, String>) -> Result<String, Option<
 }
 
 /// `files` that changed after `start` may not be what was read, so then nothing is recorded.
-pub fn record(base: &str, id: &str, files: &[PathBuf], envs: &[String], set: &HashMap<String, String>, start: SystemTime) -> Result<()> {
+pub fn record(base: &str, id: &str, files: &[PathBuf], envs: &[String], set: &HashMap<String, String>, start: SystemTime, folder: Option<&Path>) -> Result<()> {
     note_steady(id, files.iter().map(|f| f.as_path()), envs.iter().map(String::as_str), set);
     if files.iter().any(|f| fs::metadata(f).and_then(|m| m.modified()).is_ok_and(|m| m >= start)) { return Ok(()) }
-    let r = json!({"id": id, "files": files.iter().map(|f| json!([f, hash_path(f)])).collect::<Vec<_>>(),
+    let r = json!({"id": id, "files": files.iter().map(|f| json!([folder.and_then(|d| f.strip_prefix(d).ok()).map_or(f.clone(), |r| Path::new(".").join(r)), hash_path(f)])).collect::<Vec<_>>(), "from": folder,
         "envs": envs.iter().map(|k| json!([k, var(k, set)])).collect::<Vec<_>>()});
     let p = root().join("records").join(base);
     let mut v = match read_json(&p) { Some(Value::Array(a)) => a, _ => vec![] };
-    v.retain(|x| x["files"] != r["files"] || x["envs"] != r["envs"]);
+    v.retain(|x| x["files"] != r["files"] || x["envs"] != r["envs"] || (x["from"] != r["from"] && x["id"] != r["id"]));
     v.push(r);
-    if v.len() > 8 { v.remove(0); }
+    if v.len() > 16 { v.remove(0); }
     write_atomic(&p, json!(v).to_string().as_bytes())
 }
 
@@ -100,6 +117,8 @@ pub fn trim() -> Result<()> {
         let old = fs::metadata(e.path().join("state")).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(7 * 86400));
         if old && !e.path().is_symlink() { let _ = fs::remove_dir_all(e.path()); }
     }
+    // What build scripts did, if it's gone.
+    for e in fs::read_dir(root().join("scripts")).into_iter().flatten().flatten() { if fs::read_to_string(e.path()).is_ok_and(|id| !dir(&id).exists()) { let _ = fs::remove_file(e.path()); } }
     v.sort();
     let sizes: Vec<u64> = v.iter().map(|x| size(&x.1)).collect();
     let mut total: u64 = sizes.iter().sum();

@@ -8,7 +8,7 @@ pub struct Settings { pub flags: Vec<String>, pub linker: Option<String>, pub js
 
 /// A finished unit, or one whose metadata is ready while its code is still being made.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct Out { id: String, /** Variables from outside that went into it. */ vars: Vec<(String, Option<String>)>, /** What dependents see of it, by content. */ face: String, /** All of it, for linking. */ whole: String, rmeta: Option<PathBuf>, lib: Option<PathBuf>, script: Script }
+struct Out { id: String, /** A macro that looks at the folder of the crate using it. */ nosy: bool, /** Variables from outside that went into it. */ vars: Vec<(String, Option<String>)>, /** What dependents see of it, by content. */ face: String, /** All of it, for linking. */ whole: String, rmeta: Option<PathBuf>, lib: Option<PathBuf>, script: Script }
 
 #[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Script { dir: Option<PathBuf>, cfgs: Vec<String>, checks: Vec<String>, envs: Vec<(String, String)>, libs: Vec<String>, search: Vec<String>, args: Vec<(String, String)>, meta: Vec<(String, String)>, warnings: Vec<String>, errors: Vec<String>, files: Vec<String>, watch: Vec<String> }
@@ -16,7 +16,7 @@ pub struct Script { dir: Option<PathBuf>, cfgs: Vec<String>, checks: Vec<String>
 #[derive(Default)]
 struct State { out: Vec<Option<Out>>, done: Vec<bool>, failed: Vec<bool>, started: Vec<bool>, running: usize, reused: usize, built: usize, /** Those that will be the same as long as what they depend on is. */ fixed: Vec<bool>, why: BTreeMap<String, String>, times: BTreeMap<String, f64>, error: Option<anyhow::Error> }
 
-pub struct Exec<'a> { g: &'a Graph, set: &'a Settings, pub idents: Vec<String>, closure: Vec<Vec<usize>>, rank: Vec<f64>, state: Mutex<State>, wake: Condvar, jobs: jobserver::Client, rustc: PathBuf, pub ui: Ui, memory: u64 }
+pub struct Exec<'a> { g: &'a Graph, set: &'a Settings, pub idents: Vec<String>, /** Where each is worked on, see `[share]`: an ident of its own for each folder. */ pub homes: Vec<String>, share: bool, closure: Vec<Vec<usize>>, rank: Vec<f64>, state: Mutex<State>, wake: Condvar, jobs: jobserver::Client, rustc: PathBuf, pub ui: Ui, memory: u64 }
 
 pub struct Test { pub name: String, /** What it was made from, and the programs it may start. */ pub id: String, /** Or it's documentation. */ pub program: Option<PathBuf>, pub harness: bool, pub dir: PathBuf, pub env: Vec<(String, String)>, pub doc: Vec<String> }
 
@@ -34,14 +34,17 @@ impl<'a> Exec<'a> {
     pub fn new(g: &'a Graph, set: &'a Settings) -> Result<Self> {
         let n = g.units.len();
         let threads = std::thread::available_parallelism()?.get();
-        let mut e = Exec { g, set, idents: vec![], closure: vec![], rank: vec![0.0; n], wake: Condvar::new(), jobs: jobserver::Client::new(threads)?, rustc: g.tool.sysroot.join("bin/rustc"), memory: hot::limit(&g.ws_root), ui: Ui::new(&g.ws_root, set.quiet, set.json, set.start),
+        let mut e = Exec { g, set, idents: vec![], homes: vec![], share: config::ours(&g.ws_root).get("share").and_then(|s| s.get("folders")).and_then(|x| x.as_bool()).unwrap_or(true), closure: vec![], rank: vec![0.0; n], wake: Condvar::new(), jobs: jobserver::Client::new(threads)?, rustc: g.tool.sysroot.join("bin/rustc"), memory: hot::limit(&g.ws_root), ui: Ui::new(&g.ws_root, set.quiet, set.json, set.start),
             state: Mutex::new(State { out: vec![None; n], done: vec![false; n], failed: vec![false; n], started: vec![false; n], fixed: vec![false; n], ..Default::default() }) };
         // Dependencies come first in `units`, so one pass is enough.
         for u in &g.units {
             let (k, p) = (&u.key, &g.pkgs[u.key.pkg]);
             let deps: Vec<_> = u.deps.iter().map(|d| (&d.0, &e.idents[d.1])).collect();
-            let place = p.source.clone().unwrap_or_else(|| p.manifest.dir.display().to_string());
+            let mine = e.share && p.source.is_none() && p.manifest.dir.starts_with(&g.ws_root);
+            let place = p.source.clone().unwrap_or_else(|| if mine { "any folder".into() } else { p.manifest.dir.display().to_string() });
             e.idents.push(hash(&format!("1 {} {} {place} {:?} {} {:?} {:?} {:?} {:?} {:?} {}", p.manifest.name, p.manifest.version, p.manifest.targets[k.target].name, p.manifest.targets[k.target].kind, k.mode, k.features, k.profile, deps, set.flags, g.tool.version))[..16].to_owned());
+            let ident = e.idents.last().unwrap();
+            e.homes.push(if mine { hash(&format!("{ident} {:?}", g.ws_root))[..16].to_owned() } else { ident.clone() });
             let mut c = BTreeSet::new();
             for (_, d) in Self::libs(u) { c.insert(*d); if e.kind(*d) != "proc-macro" { c.extend(e.closure[*d].iter().copied()) } }
             e.closure.push(c.into_iter().collect());
@@ -60,7 +63,7 @@ impl<'a> Exec<'a> {
         u.deps.iter().all(|d| s.done[d.1] || (!whole && u.key.mode != Mode::RunScript && s.out[d.1].is_some())) && (!whole || self.closure[i].iter().all(|d| s.done[*d]))
     }
 
-    fn known_file(&self) -> PathBuf { root().join("known").join(hash(&format!("2 {:?} {} {}", self.idents, self.set.release, self.set.linker.as_deref().unwrap_or_default()))) }
+    fn known_file(&self) -> PathBuf { root().join("known").join(hash(&format!("3 {:?} {} {}", self.idents, self.set.release, self.set.linker.as_deref().unwrap_or_default()))) }
 
     /// Crates from a registry can't change. If all that one depends on is as it was, so is what came of it, and there's
     /// no need to look at its inputs again.
@@ -257,7 +260,7 @@ impl<'a> Exec<'a> {
     }
 
     /// Looks the inputs up. A miss comes with the reason, compared to the last time.
-    fn lookup(&self, i: usize, inputs: &[(String, String)], envs: &HashMap<String, String>) -> Result<(String, Result<String, String>)> {
+    fn lookup(&self, i: usize, inputs: &[(String, String)], envs: &HashMap<String, String>, folder: Option<&Path>) -> Result<(String, Result<String, String>)> {
         let u = &self.g.units[i];
         let m = &self.g.pkgs[u.key.pkg].manifest;
         let base = hash(&format!("{inputs:?}"));
@@ -267,7 +270,7 @@ impl<'a> Exec<'a> {
             fs::File::options().create(true).append(true).open(&f)?.write_all(l.as_bytes())?;
         }
         let last = root().join("last").join(hash(&format!("{} {} {:?} {:?} {:?} {:?}", m.name, m.version, m.targets[u.key.target].name, u.key.mode, u.key.host, self.g.ws_root)));
-        let r = match store::find(&base, envs) {
+        let r = match store::find(&base, envs, folder) {
             Ok(id) => Ok(id),
             Err(why) => Err(why.unwrap_or_else(|| match read_json(&last) {
                 None => "first time building it".into(),
@@ -324,7 +327,7 @@ impl<'a> Exec<'a> {
         let u = &self.g.units[i];
         let (k, p) = (&u.key, &self.g.pkgs[u.key.pkg]);
         let (m, t) = (&p.manifest, &p.manifest.targets[k.target]);
-        let (name, ident, links, check) = (crate_name(&t.name), &self.idents[i], self.links(i), matches!(k.mode, Mode::Check | Mode::CheckTest));
+        let (name, ident, home, links, check) = (crate_name(&t.name), &self.idents[i], &self.homes[i], self.links(i), matches!(k.mode, Mode::Check | Mode::CheckTest));
         let clippy = self.set.clippy.as_ref().filter(|_| p.member && check);
         let (cwd, src) = match t.src.strip_prefix(&self.g.ws_root) { Ok(s) if p.source.is_none() => (&self.g.ws_root, s.to_owned()), _ => (&m.dir, t.src.clone()) };
 
@@ -365,8 +368,14 @@ impl<'a> Exec<'a> {
 
         let prelink = self.set.prelink && links && (tested || matches!(t.kind, "bin" | "example")) && k.profile.lto == "false";
         inputs.insert(0, ("the compiler".into(), format!("{} {}", self.g.tool.version, clippy.is_some())));
-        inputs.push(("its flags or features".into(), format!("{a:?} {cwd:?} {check}")));
-        inputs.push(("its package details".into(), format!("{envs:?}")));
+        // The same code in another folder is the same crate, as long as nothing in it knows where it is. What the compiler is
+        // asked for is noted with the result, see `store::find`. Macros can look without anyone noticing.
+        let folder = Some(self.g.ws_root.as_path()).filter(|w| self.share && !self.set.hot && p.source.is_none() && m.dir.starts_with(w) && !self.closure[i].iter().any(|d| deps[d].nosy));
+        let placed = |k: &str| matches!(k, "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "CARGO_TARGET_TMPDIR") || k.starts_with("CARGO_BIN_EXE_");
+        inputs.push(("its flags or features".into(), format!("{a:?} {:?} {check}", if folder.is_some() { Path::new("any folder") } else { cwd })));
+        inputs.push(("its package details".into(), format!("{:?}", envs.iter().map(|(k, v)| (k, if folder.is_some() && placed(k) { "" } else { v })).collect::<Vec<_>>())));
+        // Clippy looks for its settings from the crate's folder up, and doesn't say so if there are none.
+        if clippy.is_some() && let Some(c) = m.dir.ancestors().flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")]).find(|c| c.is_file()) { inputs.push(("clippy's settings".into(), hash_file(&c).unwrap_or_default())) }
         // Where dependencies are doesn't matter, only what they are. Linking reads their code, the rest just their interface.
         // Sorted by name: their order in the graph differs from project to project.
         let mut from: Vec<(String, String)> = Self::libs(u).map(|(n, d)| (format!("the import {n}"), self.idents[*d].clone())).collect();
@@ -379,8 +388,8 @@ impl<'a> Exec<'a> {
         let pieces = self.set.hot && prelink;
         if pieces { inputs.push(("running hot".into(), "1".into())) }
         let set: HashMap<String, String> = envs.iter().cloned().collect();
-        let (base, hit) = self.lookup(i, &inputs, &set)?;
-        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set); (Some(l), again.or(hit)) };
+        let (base, hit) = self.lookup(i, &inputs, &set, folder)?;
+        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set, folder); (Some(l), again.or(hit)) };
         let why = match hit {
             Ok(id) => {
                 let dir = store::dir(&id);
@@ -393,17 +402,17 @@ impl<'a> Exec<'a> {
 
         let _slot = self.slot()?;
         self.begin(i, if clippy.is_some() || check { "Checking" } else { "Compiling" }, &why);
-        let alone = if k.profile.incremental { Some(lock(ident)?) } else { None };
+        let alone = if k.profile.incremental { Some(lock(home)?) } else { None };
         // Only the project's own: what it depends on is edited elsewhere.
         let mine = p.source.is_none() && m.dir.starts_with(&self.g.ws_root);
-        let hot = mine && k.profile.incremental && hot::fits(ident, self.memory);
+        let hot = mine && k.profile.incremental && hot::fits(home, self.memory);
         mark("place found");
         let id = format!("{}{}", if hot { "m" } else { "" }, hash(&format!("{base} {:?} {}", SystemTime::now(), std::process::id())));
         let dir = store::dir(&id);
         fs::create_dir_all(&dir)?;
         // rustc remakes all machine code if the output folder moves. So with incremental work kept, it stays the same
         // and results are moved to the store, never shared: the next build may write into the same files.
-        let inc = if alone.is_some() { hot::work(ident, hot)? } else { root().join("inc").join(ident) };
+        let inc = if alone.is_some() { hot::work(home, hot)? } else { root().join("inc").join(home) };
         let work = if k.profile.incremental {
             let w = inc.join("out");
             let _ = fs::remove_dir_all(&w);
@@ -411,6 +420,8 @@ impl<'a> Exec<'a> {
             w
         } else { dir.clone() };
         let mut c = match clippy { Some(_) => { let mut c = Command::new(self.g.tool.sysroot.join("bin/clippy-driver")); c.arg(&self.rustc); c } None => Command::new(&self.rustc) };
+        // Before the project's own flags, the last one that fits counts.
+        if folder.is_some() { c.arg(format!("--remap-path-prefix={}=.", self.g.ws_root.display())); }
         c.args(&a).current_dir(cwd).envs(envs.iter().map(|(k, v)| (k, v))).arg("--out-dir").arg(&work);
         // The default name on purpose: a path in --emit counts as a changed setting, which costs all incremental work.
         let deps_file = dir.join(format!("{name}-{ident}.d"));
@@ -480,15 +491,15 @@ impl<'a> Exec<'a> {
             }
         }
         fs::write(dir.join("messages"), messages)?;
-        fs::write(dir.join("info"), json!({"name": m.name, "ident": ident, "dir": if p.source.is_none() { Some(&m.dir) } else { None }, "version": m.version, "source": p.source, "kind": t.kind, "check": check, "features": k.features, "opt": k.profile.opt, "debug": k.profile.debug,
+        fs::write(dir.join("info"), json!({"name": m.name, "ident": home, "dir": if p.source.is_none() { Some(&m.dir) } else { None }, "version": m.version, "source": p.source, "kind": t.kind, "check": check, "features": k.features, "opt": k.profile.opt, "debug": k.profile.debug,
             "assertions": k.profile.debug_assertions, "overflow": k.profile.overflow_checks, "units": k.profile.codegen_units, "flags": self.set.flags, "rustc": self.g.tool.version, "host": k.host, "seconds": clock.elapsed().as_secs_f64()}).to_string())?;
         fs::write(dir.join("ok"), "")?;
         let o = self.output(&id, i, &dir)?;
         let (files, vars) = read_deps(&deps_file, cwd, p.source.is_some())?;
-        store::record(&base, &id, &files, &vars, &set, start)?;
+        store::record(&base, &id, &files, &vars, &set, start, folder)?;
         self.state.lock().unwrap().times.insert(ident.clone(), clock.elapsed().as_secs_f64());
         mark("recorded");
-        if hot { hot::tidy(ident) }
+        if hot { hot::tidy(home) }
         mark("tidied");
         Ok(Some(o))
     }
@@ -507,7 +518,8 @@ impl<'a> Exec<'a> {
         // While it's still being made there's no code yet, and nobody who links asks before there is.
         let whole = match &lib { Some(p) if !last && dir.join("ok").exists() => kept("whole", p)?, _ => id.to_owned() };
         let face = match (&rmeta, &lib) { (Some(p), _) => kept("face", p)?, (None, Some(_)) => whole.clone(), _ => id.to_owned() };
-        Ok(Out { id: id.into(), vars: vec![], face, whole, rmeta, lib, script: Script::default() })
+        let nosy = match &lib { Some(p) if t.kind == "proc-macro" && dir.join("ok").exists() => match fs::read_to_string(dir.join("nosy")) { Ok(s) => s == "1", Err(_) => { let n = contains(p, b"CARGO_MANIFEST_"); fs::write(dir.join("nosy"), if n { "1" } else { "0" })?; n } }, _ => false };
+        Ok(Out { id: id.into(), nosy, vars: vec![], face, whole, rmeta, lib, script: Script::default() })
     }
 
     fn message(&self, i: usize, v: &Value) -> Result<()> {
@@ -556,8 +568,8 @@ impl<'a> Exec<'a> {
         let out = Path::new("run/build").join(format!("{}-{}", m.name, self.idents[i])).join("out");
         let inputs = vec![("ruv's folder layout".to_owned(), "2".to_owned()), ("its build script".to_owned(), exe.face.clone()), ("what its build script is told".to_owned(), format!("{e:?}"))];
         let set: HashMap<String, String> = e.iter().cloned().collect();
-        let (base, hit) = self.lookup(i, &inputs, &set)?;
-        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set); (Some(l), again.or(hit)) };
+        let (base, hit) = self.lookup(i, &inputs, &set, None)?;
+        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set, None); (Some(l), again.or(hit)) };
         let load = |id: &str, text: &str| Out { id: id.into(), face: id.into(), script: parse_script(text, &store::dir(id).join(&out)), ..Default::default() };
         let why = match hit {
             Ok(id) => {
@@ -591,19 +603,20 @@ impl<'a> Exec<'a> {
             return Ok(None)
         }
         fs::write(dir.join("stdout"), &text)?;
-        if p.source.is_none() { fs::write(dir.join("info"), json!({"name": m.name, "ident": self.idents[i], "dir": m.dir}).to_string())? }
+        if p.source.is_none() { fs::write(dir.join("info"), json!({"name": m.name, "ident": self.homes[i], "dir": m.dir}).to_string())? }
         fs::write(dir.join("ok"), "")?;
         let mut files: Vec<PathBuf> = o.script.files.iter().map(|f| m.dir.join(f)).collect();
         // It didn't say what it reads: then it's everything in the crate, unless that can't change.
         if files.is_empty() && o.script.watch.is_empty() && p.source.is_none() { files.push(m.dir.clone()) }
-        // If it did the same as last time, that one stays in use, and nothing that depends on it has to be made again.
-        let all = |d: &Path, text: &str| hash(&format!("{} {}", text.replace(&d.display().to_string(), "."), hash_path(&d.join("run"))));
-        let last = root().join("scripts").join(&self.idents[i]);
+        // If it did the same before, here or in another folder, that one stays in use, and nothing that depends on it has to be
+        // made again. What it wants to be run again for doesn't change what it did.
+        let did: Vec<_> = text.lines().filter(|l| !l.trim_start_matches("cargo:").trim_start_matches(':').starts_with("rerun-if-")).collect();
+        let last = root().join("scripts").join(hash(&format!("{} {} {}", self.idents[i], did.join("\n").replace(&dir.display().to_string(), "."), hash_path(&dir.join("run")))));
         let o = match fs::read_to_string(&last).ok().filter(|l| *l != id && store::dir(l).join("ok").exists()) {
-            Some(l) if fs::read_to_string(store::dir(&l).join("stdout")).is_ok_and(|t| all(&store::dir(&l), &t) == all(&dir, &text)) => { fs::remove_dir_all(&dir)?; load(&l, &text.replace(&dir.display().to_string(), &store::dir(&l).display().to_string())) }
+            Some(l) => { fs::remove_dir_all(&dir)?; load(&l, &text.replace(&dir.display().to_string(), &store::dir(&l).display().to_string())) }
             _ => { write_atomic(&last, id.as_bytes())?; o }
         };
-        store::record(&base, &o.id, &files, &o.script.watch, &set, start)?;
+        store::record(&base, &o.id, &files, &o.script.watch, &set, start, None)?;
         self.state.lock().unwrap().times.insert(self.idents[i].clone(), clock.elapsed().as_secs_f64());
         Ok(Some(o))
     }

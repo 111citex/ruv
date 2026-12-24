@@ -149,7 +149,7 @@ fn real() -> Result<i32> {
             let g = graph::load(&cwd, &graph::Options { check, release, workspace: true, ..Default::default() }, &flags)?;
             let set = exec::Settings { flags: flags.clone(), linker: linker.clone(), json, quiet, start: clock, prelink: false, release, hot: false, clippy: None };
             let e = exec::Exec::new(&g, &set)?;
-            idents.extend(g.units.iter().zip(&e.idents).filter(|(u, _)| { let p = &g.pkgs[u.key.pkg]; p.source.is_none() && p.manifest.dir.starts_with(&g.ws_root) }).map(|x| x.1.clone()));
+            idents.extend(g.units.iter().zip(&e.homes).filter(|(u, _)| { let p = &g.pkgs[u.key.pkg]; p.source.is_none() && p.manifest.dir.starts_with(&g.ws_root) }).map(|x| x.1.clone()));
             place = Some((g.ws_root.clone(), e.target_dir()));
         }
         let (project, target) = place.context("no project here")?;

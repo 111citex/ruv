@@ -57,7 +57,7 @@ fn has_docs(dir: &Path) -> bool {
 }
 
 /// The same program in the same surroundings: what it's made from, its arguments, and the files next to it.
-fn mark(t: &Test, s: &Settings, files: &str) -> PathBuf { root().join("passed").join(hash(&format!("2 {} {} {:?} {:?} {files}", t.id, t.name, s.filter, s.args))) }
+fn mark(t: &Test, s: &Settings, files: &str) -> PathBuf { root().join("passed").join(hash(&format!("3 {} {} {:?} {:?} {:?} {files}", t.id, t.name, t.dir, s.filter, s.args))) }
 
 /// What tests could read. The code that's compiled isn't part of it, that's known better already.
 fn files(dir: &Path) -> String {

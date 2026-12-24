@@ -20,6 +20,9 @@ pub fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
     Ok(fs::rename(tmp, p)?)
 }
 
+/// Whether a file has these bytes in it.
+pub fn contains(p: &Path, what: &[u8]) -> bool { fs::read(p).is_ok_and(|b| memchr::memmem::find(&b, what).is_some()) }
+
 pub fn hash(s: &str) -> String { blake3::hash(s.as_bytes()).to_hex()[..32].to_owned() }
 
 /// Big files are only read again if their time, size or place on disk changed. Small ones are as quick to read as to look up.

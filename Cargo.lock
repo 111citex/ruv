@@ -549,6 +549,7 @@ dependencies = [
  "flate2",
  "jobserver",
  "libc",
+ "memchr",
  "object",
  "postcard",
  "quote",
