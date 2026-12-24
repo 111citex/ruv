@@ -1,6 +1,6 @@
 [package]
 name = "ruv"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Mohamed A."]
 description = "A fast Rust build tool and cargo alternative: shared build store, builds on save, hot reload, parallel tests"
