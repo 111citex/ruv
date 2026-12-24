@@ -239,6 +239,7 @@ fn prelinked(linker: &str, args: &[String], why: &mut String) -> Result<bool> {
         let near = out.parent().context("no folder")?.join(".ruv");
         fs::create_dir_all(&near)?;
         let copy = near.join(&name);
+        if !copy.exists() { let _ = fs::remove_file(&copy); }
         if !copy.exists() && fs::hard_link(&library, &copy).is_err() { std::os::unix::fs::symlink(&library, &copy)?; }
         let mut c: Vec<String> = vec![dir.join("outside.o").display().to_string()];
         c.extend(args.iter().filter(|a| !outside(a) && !a.contains("-z,now") && *a != "-Wl,--gc-sections").cloned());

@@ -18,12 +18,25 @@ fn var(k: &str, set: &HashMap<String, String>) -> Value {
     set.get(k).cloned().or_else(|| env::var(k).ok()).map_or(Value::Null, Value::from)
 }
 
+/// The prelinked libraries a program needs that are kept elsewhere. In memory, and saved from there, it only has links to them.
+fn libraries(d: &Path) -> impl Iterator<Item = PathBuf> { fs::read_dir(d.join(".ruv")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_symlink()) }
+
+/// Finished, and nothing it needs was deleted since.
+pub fn ready(id: &str) -> bool { let d = dir(id); d.join("ok").exists() && libraries(&d).all(|l| l.exists()) }
+
 /// Marks it as used, if it's there. Writing that down once an hour is enough.
 pub fn touch(id: &str) -> bool {
-    let p = dir(id).join("ok");
-    let Ok(m) = fs::metadata(&p) else { return false };
-    if m.modified().is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(1800)) { let _ = fs::File::options().write(true).open(p).and_then(|f| f.set_modified(SystemTime::now())); }
+    if !ready(id) { return false }
+    let d = dir(id);
+    fresh(&d.join("ok"));
+    // Else they'd look unused, and go before the program does.
+    for l in libraries(&d) { if let Some(d) = l.canonicalize().ok().as_deref().and_then(Path::parent) { fresh(&d.join("ok")) } }
     true
+}
+
+fn fresh(p: &Path) {
+    let Ok(m) = fs::metadata(p) else { return };
+    if m.modified().is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(1800)) { let _ = fs::File::options().write(true).open(p).and_then(|f| f.set_modified(SystemTime::now())); }
 }
 
 /// The outside variables that went into it, if there was nothing else from outside: no files but a registry's.
@@ -61,7 +74,7 @@ pub fn find(base: &str, set: &HashMap<String, String>, folder: Option<&Path>) ->
     let at = |f: &str| match (f.strip_prefix("./"), folder) { (Some(r), Some(d)) => d.join(r), _ => PathBuf::from(f) };
     for r in v.as_array().into_iter().flatten().rev() {
         let id = r["id"].as_str().unwrap_or_default();
-        if !dir(id).join("ok").exists() { why.get_or_insert("its build was cleared from the store".to_owned()); continue }
+        if !ready(id) { why.get_or_insert("its build was cleared from the store".to_owned()); continue }
         let file = r["files"].as_array().into_iter().flatten().find(|f| {
             let p = at(f[0].as_str().unwrap_or_default());
             f[1].as_str() != Some(seen.entry(p.clone()).or_insert_with(|| hash_path(&p)))
@@ -128,4 +141,25 @@ pub fn trim() -> Result<()> {
         if fs::remove_dir_all(p).is_ok() { total -= n }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_program_without_its_library_is_not_ready() {
+        let (a, b) = (format!("test-program-{}", std::process::id()), format!("test-library-{}", std::process::id()));
+        fs::create_dir_all(dir(&a).join(".ruv")).unwrap();
+        fs::create_dir_all(dir(&b)).unwrap();
+        for f in [dir(&a).join("ok"), dir(&b).join("ok"), dir(&b).join("libruv-x.so")] { fs::write(f, "").unwrap() }
+        std::os::unix::fs::symlink(dir(&b).join("libruv-x.so"), dir(&a).join(".ruv/libruv-x.so")).unwrap();
+        // Long ago, so that using it is noted.
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for d in [&a, &b] { fs::File::options().write(true).open(dir(d).join("ok")).unwrap().set_modified(old).unwrap() }
+        let kept = touch(&a) && [&a, &b].iter().all(|d| fs::metadata(dir(d).join("ok")).unwrap().modified().unwrap() > old + Duration::from_secs(3600));
+        fs::remove_dir_all(dir(&b)).unwrap();
+        let gone = !ready(&a) && !touch(&a);
+        fs::remove_dir_all(dir(&a)).unwrap();
+        assert_eq!((kept, gone), (true, true));
+    }
 }
