@@ -181,6 +181,10 @@ impl Ui {
     }
     pub fn frame(&self) -> Duration { Duration::from_millis(self.look.speed.min(50)) }
 
+    pub fn elapsed(&self) -> Duration { self.start.elapsed() }
+    /// Takes the moving part away.
+    pub fn wipe(&self) { if self.live { let mut s = self.state.lock().unwrap(); s.rows.clear(); self.draw(&mut s, "", false) } }
+
     pub fn done(&self, what: &str, more: &str, time: &str) {
         eprintln!("{} {what} {} {}", self.paint(&self.look.done, self.look.ok), self.paint(more, self.look.dim), self.paint(time, self.look.to));
     }

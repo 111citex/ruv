@@ -1,9 +1,10 @@
 //! From manifests and `Cargo.lock` to every compiler run, with its features and profile.
-use crate::{cfg, config, manifest::{self, Dep, Kind, Manifest}, util::*};
+use crate::{cfg, config, manifest::{self, Dep, Kind, Manifest}, resolve, util::*};
 use anyhow::{Context, Result, bail};
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, fs, path::{Path, PathBuf}, process::Command};
 use toml::{Table, Value};
 
+#[derive(Clone)]
 pub struct Toolchain { pub version: String, pub host: String, pub sysroot: PathBuf, pub cfg: Vec<String> }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -56,11 +57,12 @@ pub fn toolchain(flags: &[String]) -> Result<Toolchain> {
     Ok(Toolchain { host, sysroot, cfg: cfg.lines().map(str::to_owned).collect(), version })
 }
 
-struct Locked { name: String, version: String, source: Option<String>, checksum: Option<String>, deps: Vec<String> }
+#[derive(Clone, PartialEq, Debug)]
+pub struct Locked { pub name: String, pub version: String, pub source: Option<String>, pub checksum: Option<String>, pub deps: Vec<String> }
 
-fn read_lock(root: &Path) -> Result<Vec<Locked>> {
+pub fn read_lock(root: &Path) -> Result<Vec<Locked>> {
     let p = root.join("Cargo.lock");
-    if !p.is_file() { bail!("{} doesn't exist. ruv can't pick versions by itself yet", p.display()) }
+    if !p.is_file() { bail!("there's no Cargo.lock. It is out of date") }
     let t = manifest::read(&p)?;
     Ok(t.get("package").and_then(Value::as_array).into_iter().flatten().map(|p| {
         let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -105,7 +107,7 @@ fn source_dir(l: &Locked) -> Result<PathBuf> {
             if p.join("Cargo.toml").is_file() { return Ok(p) }
         }
     } else { bail!("{} is from {source}, which ruv doesn't support yet", l.name) }
-    bail!("{} {} isn't downloaded, and ruv can't download yet", l.name, l.version)
+    bail!("{} {} isn't downloaded", l.name, l.version)
 }
 
 fn find_package(d: &Path, name: &str, depth: usize) -> Option<PathBuf> {
@@ -124,7 +126,7 @@ impl Features<'_> {
     fn edges(&self, p: usize, host: bool, name: Option<&str>) -> Result<Vec<(Dep, usize, bool)>> {
         for (d, what) in &self.pkgs[p].missing {
             let wanted = name.map_or(!d.optional, |n| n == d.name) && d.kind != Kind::Dev;
-            if wanted && d.target.as_ref().map_or(Ok(true), |t| cfg::matches(t, &self.tool.host, &self.tool.cfg))? { bail!("{what} isn't downloaded, and ruv can't download yet") }
+            if wanted && d.target.as_ref().map_or(Ok(true), |t| cfg::matches(t, &self.tool.host, &self.tool.cfg))? { bail!("{what} isn't downloaded") }
         }
         let mut out = vec![];
         for (d, to) in &self.pkgs[p].links {
@@ -296,7 +298,15 @@ pub fn load(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> {
         return Ok(Graph { pkgs: s.pkgs, units: s.units, roots: s.roots, ws_root: s.ws_root, tool, config: config::load(cwd)? })
     }
     let before = std::time::SystemTime::now();
-    let g = solve(cwd, opt, tool)?;
+    let g = match solve(cwd, opt, tool.clone()) {
+        Ok(g) => g,
+        Err(e) => {
+            let mut e = format!("{e:#}");
+            if e.contains("out of date") { update(cwd, &tool, true)?; e = match solve(cwd, opt, tool.clone()) { Ok(_) => String::new(), Err(e) => format!("{e:#}") } }
+            if e.contains("isn't downloaded") { fetch(cwd, &tool)? }
+            solve(cwd, opt, tool)?
+        }
+    };
     let mut paths = vec![g.ws_root.join("Cargo.lock")];
     let homes = [config::cargo_home()];
     for d in cwd.ancestors().map(|d| d.join(".cargo")).chain(homes) { paths.extend([d.join("config"), d.join("config.toml")]) }
@@ -318,24 +328,105 @@ pub fn load(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> {
 
 struct Solved { graph: Graph, ws_root: PathBuf, local: Vec<PathBuf>, globs: Vec<PathBuf> }
 
-fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
-    let here = cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()).context("there's no Cargo.toml here or above")?;
-    let ws = manifest::workspace(here)?;
-    let config = config::load(cwd)?;
-    let lock = read_lock(&ws.0)?;
-    let member_dirs = members(&ws.0, &ws.1)?;
+struct Locals { ws: (PathBuf, Table), members: Vec<PathBuf>, local: BTreeMap<PathBuf, Manifest> }
 
-    // Crates by folder: the members, what they point to, and patches.
+/// The crates that are folders: the members, what they point to, and patches.
+fn locals(here: &Path) -> Result<Locals> {
+    let ws = manifest::workspace(here)?;
+    let members = members(&ws.0, &ws.1)?;
     let mut local: BTreeMap<PathBuf, Manifest> = BTreeMap::new();
-    let mut todo = member_dirs.clone();
-    for v in ws.1.get("patch").and_then(Value::as_table).into_iter().flatten().filter_map(|(_, v)| v.as_table()).flatten() { if let Some(p) = v.1.get("path").and_then(Value::as_str) { todo.push(ws.0.join(p)) } }
+    let mut todo = members.clone();
+    todo.extend(resolve::patches(&ws.0, &ws.1));
     while let Some(d) = todo.pop() {
         let d = d.canonicalize().with_context(|| d.display().to_string())?;
         if local.contains_key(&d) { continue }
-        let m = if member_dirs.contains(&d) { manifest::load(&d, Some(&ws))? } else { manifest::load(&d, Some(&manifest::workspace(&d)?))? };
-        todo.extend(m.deps.iter().filter(|x| x.kind != Kind::Dev || member_dirs.contains(&d)).filter_map(|x| x.path.clone()));
+        let m = if members.contains(&d) { manifest::load(&d, Some(&ws))? } else { manifest::load(&d, Some(&manifest::workspace(&d)?))? };
+        todo.extend(m.deps.iter().filter(|x| x.kind != Kind::Dev || members.contains(&d)).filter_map(|x| x.path.clone()));
         local.insert(d, m);
     }
+    Ok(Locals { ws, members, local })
+}
+
+pub fn member_names(here: &Path) -> Result<Vec<(String, PathBuf)>> { let l = locals(here)?; Ok(l.members.iter().map(|m| (l.local[m].name.clone(), m.clone())).collect()) }
+
+fn here(cwd: &Path) -> Result<&Path> { cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()).context("there's no Cargo.toml here or above") }
+
+fn resolver(ws: &Table, edition: Option<&str>) -> String {
+    ws.get("workspace").and_then(|w| w.get("resolver")).or(ws.get("package").and_then(|p| p.get("resolver"))).and_then(Value::as_str).map(str::to_owned)
+        .unwrap_or(match edition { Some(e) if e >= "2024" => "3", Some("2021") => "2", _ => "1" }.into())
+}
+
+/// Picks versions and writes `Cargo.lock`. Those locked before stay if `keep`.
+pub fn update(cwd: &Path, tool: &Toolchain, keep: bool) -> Result<Vec<Locked>> {
+    let (new, old, file, text) = plan_update(cwd, tool, keep)?;
+    if new != old { write_atomic(&file, resolve::write(&new, &text).as_bytes())? }
+    Ok(new)
+}
+
+/// The new versions, the old ones, and the lock file with its text.
+pub fn plan_update(cwd: &Path, tool: &Toolchain, keep: bool) -> Result<(Vec<Locked>, Vec<Locked>, PathBuf, String)> {
+    let l = locals(here(cwd)?)?;
+    let file = l.ws.0.join("Cargo.lock");
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let old = if text.is_empty() { vec![] } else { read_lock(&l.ws.0)? };
+    let mut fixed = HashMap::new();
+    for (i, x) in old.iter().enumerate().filter(|(_, x)| x.source.as_deref().is_some_and(|s| s.starts_with("git+"))) { if let Ok(d) = source_dir(x) { fixed.insert(i, manifest::load(&d, Some(&manifest::workspace(&d)?))?); } }
+    let edition = l.local.get(&l.ws.0).map(|m| m.edition.clone());
+    // Newer ones prefer crates that work with the project's Rust, or the one that's here.
+    let rust = (resolver(&l.ws.1, edition.as_deref()) == "3").then(|| l.members.iter().filter_map(|m| crate::registry::rust_version(l.local[m].package.get("rust-version")?)).min()
+        .or_else(|| semver::Version::parse(tool.version.split_whitespace().nth(1)?.split('-').next()?).ok())).flatten();
+    let kept: Vec<Locked> = if keep { old.clone() } else { old.iter().enumerate().map(|(i, x)| if fixed.contains_key(&i) { x.clone() } else { Locked { name: String::new(), ..x.clone() } }).collect() };
+    let new = resolve::resolve(&resolve::Input { members: &l.members, patches: resolve::patches(&l.ws.0, &l.ws.1), local: &l.local, old: &kept, fixed, rust, here: &|t| cfg::matches(t, &tool.host, &tool.cfg).unwrap_or(true) })?;
+    Ok((new, old, file, text))
+}
+
+/// Downloads what this computer needs of what's locked. One manifest says which ones are next.
+pub fn fetch(cwd: &Path, tool: &Toolchain) -> Result<()> {
+    let l = locals(here(cwd)?)?;
+    let lock = read_lock(&l.ws.0)?;
+    let ui = crate::ui::Ui::new(&l.ws.0, false, false, std::time::Instant::now());
+    let (count, size) = (&crate::registry::GOT.0, &crate::registry::GOT.1);
+    let next = |x: &Locked, m: &Manifest, member: bool| -> Result<Vec<usize>> {
+        let mut v = vec![];
+        for d in &m.deps {
+            if (d.kind == Kind::Dev && !member) || !d.target.as_ref().map_or(Ok(true), |t| cfg::matches(t, &tool.host, &tool.cfg))? { continue }
+            v.extend(lock.iter().enumerate().filter(|(_, y)| y.name == d.package && x.deps.iter().any(|z| { let mut w = z.split(' '); w.next() == Some(&y.name) && w.next().is_none_or(|v| v == y.version) })).map(|x| x.0));
+        }
+        Ok(v)
+    };
+    let mut first = vec![];
+    for (d, m) in &l.local { if let Some(x) = lock.iter().find(|x| x.source.is_none() && x.name == m.name && x.version == m.version) { first.extend(next(x, m, l.members.contains(d))?) } }
+    first.sort(); first.dedup();
+    use std::sync::atomic::Ordering::Relaxed;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let r = std::thread::scope(|s| {
+        let painter = s.spawn(|| while !stop.load(Relaxed) { std::thread::park_timeout(ui.frame()); ui.tick() });
+        let r = crate::registry::spread(first, |i| {
+            let x = &lock[*i];
+            if x.source.is_none() { return Ok(vec![]) }
+            if source_dir(x).is_err() && x.source.as_deref() == Some(crate::registry::SOURCE) {
+                ui.begin(*i, "Downloading", &x.name, &x.version);
+                let n = crate::registry::download(&x.name, &x.version, x.checksum.as_deref().context("Cargo.lock has no checksum for a crate")?);
+                ui.end(*i, n.is_ok(), false);
+                n?;
+            }
+            next(x, &manifest::load(&source_dir(x)?, None).or_else(|_| { let d = source_dir(x)?; manifest::load(&d, Some(&manifest::workspace(&d)?)) })?, false)
+        });
+        stop.store(true, Relaxed);
+        painter.thread().unpark();
+        r
+    });
+    ui.wipe();
+    r?;
+    if count.load(Relaxed) > 0 { ui.done("Downloaded", &format!("{} crates, {}", count.load(Relaxed), crate::clean::bytes(size.load(Relaxed))), &crate::ui::time(ui.elapsed())) }
+    Ok(())
+}
+
+fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
+    let here = here(cwd)?;
+    let Locals { ws, members: member_dirs, local } = locals(here)?;
+    let config = config::load(cwd)?;
+    let lock = read_lock(&ws.0)?;
 
     let mut pkgs = vec![];
     let mut slot = vec![None; lock.len()];
@@ -382,8 +473,7 @@ fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
         };
 
     let edition = ws.1.get("package").and_then(|_| index(&ws.0)).map(|i| pkgs[i].manifest.edition.clone());
-    let resolver = ws.1.get("workspace").and_then(|w| w.get("resolver")).or(ws.1.get("package").and_then(|p| p.get("resolver"))).and_then(Value::as_str).map(str::to_owned)
-        .unwrap_or(if edition.is_some_and(|e| e.as_str() >= "2021") { "2" } else { "1" }.into());
+    let resolver = resolver(&ws.1, edition.as_deref());
     let mut features = Features { pkgs: &pkgs, split: resolver != "1", on: BTreeMap::new(), deps: BTreeSet::new(), waiting: BTreeMap::new(), tool: &tool };
     for &p in &chosen {
         features.package(p, false)?;

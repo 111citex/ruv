@@ -1,3 +1,4 @@
+mod add;
 mod cfg;
 mod clean;
 mod config;
@@ -8,6 +9,8 @@ mod hot;
 mod link;
 mod live;
 mod manifest;
+mod registry;
+mod resolve;
 mod shape;
 mod store;
 mod swap;
@@ -20,6 +23,10 @@ use std::{env, os::unix::process::CommandExt, process::Command};
 const HELP: &str = "ruv build | run | check | clippy    [-p NAME] [--workspace] [--release] [--bin NAME] [--example NAME]
                                     [--features A,B] [--all-features] [--no-default-features] [-q] [--message-format=json] [-- ARGS]
 ruv run hot                         runs it, and swaps in code you change while it runs
+ruv add NAME[@VERSION][+FEATURE]    adds crates, and compiles them in the background
+        [--dev] [--build] [--optional] [--no-default-features] [-p PACKAGE] [--no-build]
+ruv remove NAME                     and takes them out again
+ruv update [--dry-run]               newest versions that fit, into Cargo.lock
 ruv clean old                       deletes this project's old builds, keeps the latest
 ruv clean full                      deletes all builds of this project and its programs, keeps dependencies
 ruv nuke                            deletes everything ruv ever built, for every project. It asks first
@@ -61,6 +68,8 @@ fn real() -> Result<i32> {
     let mut it = args.into_iter();
     let verb = it.next().unwrap_or_default();
     let (mut o, mut json, mut quiet, mut name) = (graph::Options::default(), false, false, None);
+    let (mut dry, mut keep, mut dev, mut for_build, mut optional, mut later) = (false, false, false, false, false, false);
+    let mut names: Vec<String> = vec![];
     while let Some(a) = it.next() {
         let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.to_owned(), Some(v.to_owned())));
         let mut val = || v.clone().or_else(|| it.next()).with_context(|| format!("{k} needs a value"));
@@ -76,12 +85,19 @@ fn real() -> Result<i32> {
             "--no-default-features" => o.no_default = true,
             "--check" => o.check = true,
             "--quiet" | "-q" => quiet = true,
+            "--dry-run" => dry = true,
+            "--keep" => keep = true,
+            "--dev" | "-D" => dev = true,
+            "--build" | "-B" => for_build = true,
+            "--optional" => optional = true,
+            "--no-build" => later = true,
+            _ if !k.starts_with('-') && matches!(verb.as_str(), "add" | "remove") => names.push(a),
             _ if !k.starts_with('-') && matches!(verb.as_str(), "why" | "clean" | "run") || (verb == "daemon" && name.is_none()) => name = Some(a),
             _ if verb == "daemon" && name.as_deref() == Some("watch") => { daemon::watch(std::path::Path::new(&a))?; return Ok(0) },
             _ => bail!("ruv doesn't know `{a}`\n{HELP}"),
         }
     }
-    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
+    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon" | "update" | "add" | "remove") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
     o.check |= verb == "check" || verb == "clippy";
     let cwd = env::current_dir()?;
     if verb == "nuke" { clean::nuke(&ui::Ui::new(&cwd, false, false, clock))?; return Ok(0) }
@@ -99,6 +115,22 @@ fn real() -> Result<i32> {
     let config = config::load(&cwd)?;
     let plain = graph::toolchain(&[])?;
     let (flags, linker) = flags(&config, &plain.host, &plain.cfg)?;
+    if verb == "add" || verb == "remove" {
+        let how = add::How { dev, build: for_build, optional, no_default: o.no_default, features: o.features.clone(), package: o.packages.first().cloned(), later };
+        let ui = ui::Ui::new(&cwd, quiet, false, clock);
+        if verb == "add" { add::add(&cwd, &names, &how, &plain, &ui)? } else { add::remove(&cwd, &names, &how, &plain, &ui)? }
+        return Ok(0)
+    }
+    if verb == "update" {
+        let (new, old, file, text) = graph::plan_update(&cwd, &plain, keep)?;
+        if dry { print!("{}", resolve::write(&new, &text)); return Ok(0) }
+        if new != old { util::write_atomic(&file, resolve::write(&new, &text).as_bytes())? }
+        let ui = ui::Ui::new(&cwd, quiet, false, clock);
+        let mut n = 0;
+        for l in &new { if let Some(o) = old.iter().find(|o| o.name == l.name && o.source == l.source && !new.iter().any(|x| x.name == o.name && x.version == o.version)) && !old.contains(l) && o.version != l.version { ui.done("Updated", &format!("{} {} to {}", l.name, o.version, l.version), ""); n += 1 } }
+        ui.done("Locked", &format!("{} crates, {n} updated", new.len()), &ui::time(clock.elapsed()));
+        return Ok(0)
+    }
     if verb == "clean" {
         // Every way this project can be built, to find what belongs to it.
         let (mut idents, mut place) = (std::collections::HashSet::new(), None);
