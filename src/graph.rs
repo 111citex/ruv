@@ -25,7 +25,7 @@ pub struct Unit { pub key: Key, /** Name to import it by, and which unit. */ pub
 pub struct Graph { pub pkgs: Vec<Pkg>, pub units: Vec<Unit>, pub roots: Vec<usize>, pub ws_root: PathBuf, pub tool: Toolchain, pub config: Table }
 
 #[derive(Default, Clone, Debug)]
-pub struct Options { /** Build the tests. */ pub test: bool, /** Check tests, examples and benches too. */ pub all_targets: bool, /** Only these: `lib`, `doc`, or a test by its name. */ pub only: Option<String>, pub check: bool, pub release: bool, pub packages: Vec<String>, pub workspace: bool, pub features: Vec<String>, pub all_features: bool, pub no_default: bool, pub bin: Option<String>, pub example: Option<String> }
+pub struct Options { /** Build the tests. */ pub test: bool, /** Check tests, examples and benches too. */ pub all_targets: bool, /** Only these: `lib`, `doc`, or a test by its name. */ pub only: Option<String>, pub check: bool, pub release: bool, pub packages: Vec<String>, pub workspace: bool, pub features: Vec<String>, pub all_features: bool, pub no_default: bool, pub bin: Option<String>, pub example: Option<String>, /** Instead of the profiles in `Cargo.toml` and the config files, to see what would come of it. */ pub profile: Option<(Table, Table)> }
 
 /// Asking rustc takes several starts of it, so the answers are kept until what picks or is the compiler changes.
 pub fn toolchain(flags: &[String]) -> Result<Toolchain> {
@@ -294,6 +294,9 @@ fn stamp(p: &Path) -> String {
     v.join("/")
 }
 
+/// Not kept, see `Options::profile`.
+pub fn trial(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> { Ok(solve(cwd, opt, toolchain(flags)?)?.graph) }
+
 /// Planning means reading hundreds of manifests, so a plan is kept until something it came from changes.
 pub fn load(cwd: &Path, opt: &Options, flags: &[String]) -> Result<Graph> {
     let tool = toolchain(flags)?;
@@ -501,7 +504,8 @@ fn solve(cwd: &Path, opt: &Options, tool: Toolchain) -> Result<Solved> {
     }
 
     let names: &[&str] = match (opt.release, opt.test || opt.all_targets && !opt.check) { (true, _) => &["release"], (_, true) => &["dev", "test"], _ => &["dev"] };
-    let tables: Vec<&Table> = names.iter().flat_map(|n| [&ws.1, &config].into_iter().filter_map(move |t| t.get("profile")?.get(*n)?.as_table())).collect();
+    let from = match &opt.profile { Some((a, b)) => [Some(a), Some(b)], None => [&ws.1, &config].map(|t| t.get("profile").and_then(Value::as_table)) };
+    let tables: Vec<&Table> = names.iter().flat_map(|n| from.into_iter().flatten().filter_map(move |t| t.get(*n)?.as_table())).collect();
     let mut b = Builder { pkgs: &pkgs, features, tables, opt, units: vec![], seen: HashMap::new(), same: HashMap::new(), debug: HashMap::new() };
     let mut wanted = vec![];
     for &p in &chosen {

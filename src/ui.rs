@@ -188,6 +188,7 @@ impl Ui {
     pub fn done(&self, what: &str, more: &str, time: &str) {
         eprintln!("{} {what} {} {}", self.paint(&self.look.done, self.look.ok), self.paint(more, self.look.dim), self.paint(time, self.look.to));
     }
+    pub fn row(&self, what: &str, more: &str) { eprintln!("  {} {more}", self.paint(&format!("{what:<20}"), self.look.dim)) }
     pub fn bar(&self, part: f64) {
         let n = (part * 24.0).round() as usize;
         eprint!("\r\x1b[K{}{} hold", self.paint(&"━".repeat(n), self.look.to), self.paint(&"─".repeat(24 - n), self.look.dim));

@@ -20,6 +20,14 @@ pub fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
     Ok(fs::rename(tmp, p)?)
 }
 
+pub fn ask(q: &str) -> Result<String> {
+    eprint!("{q} ");
+    std::io::Write::flush(&mut std::io::stderr())?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_owned())
+}
+
 /// Whether a file has these bytes in it.
 pub fn contains(p: &Path, what: &[u8]) -> bool { fs::read(p).is_ok_and(|b| memchr::memmem::find(&b, what).is_some()) }
 

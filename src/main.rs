@@ -2,6 +2,7 @@ mod add;
 mod cfg;
 mod clean;
 mod config;
+mod configure;
 mod daemon;
 mod exec;
 mod graph;
@@ -31,6 +32,8 @@ ruv update [--dry-run]               newest versions that fit, into Cargo.lock
 ruv test [NAME] [--lib] [--doc] [--test FILE] [-- ARGS]
                                     runs all tests, or those with NAME in their name
 ruv test changed                    only those that changed since they passed
+ruv configure [GOAL] [--release]    sets the profile for a goal, and asks first: fastest, smooth, debug, or small
+        [--dry-run] [--yes]         for a release. `undo` puts it back
 ruv clean old                       deletes this project's old builds, keeps the latest
 ruv clean full                      deletes all builds of this project and its programs, keeps dependencies
 ruv nuke                            deletes everything ruv ever built, for every project. It asks first
@@ -72,6 +75,7 @@ fn real() -> Result<i32> {
     let mut it = args.into_iter();
     let verb = it.next().unwrap_or_default();
     let (mut o, mut json, mut quiet, mut name) = (graph::Options::default(), false, false, None);
+    let mut yes = false;
     let (mut dry, mut keep, mut dev, mut for_build, mut optional, mut later) = (false, false, false, false, false, false);
     let mut names: Vec<String> = vec![];
     while let Some(a) = it.next() {
@@ -99,13 +103,14 @@ fn real() -> Result<i32> {
             "--build" | "-B" => for_build = true,
             "--optional" => optional = true,
             "--no-build" => later = true,
+            "--yes" | "-y" => yes = true,
             _ if !k.starts_with('-') && matches!(verb.as_str(), "add" | "remove" | "test") => names.push(a),
-            _ if !k.starts_with('-') && matches!(verb.as_str(), "why" | "clean" | "run") || (verb == "daemon" && name.is_none()) => name = Some(a),
+            _ if !k.starts_with('-') && matches!(verb.as_str(), "why" | "clean" | "run" | "configure") || (verb == "daemon" && name.is_none()) => name = Some(a),
             _ if verb == "daemon" && name.as_deref() == Some("watch") => { daemon::watch(std::path::Path::new(&a))?; return Ok(0) },
             _ => bail!("ruv doesn't know `{a}`\n{HELP}"),
         }
     }
-    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon" | "update" | "add" | "remove" | "test") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
+    if !matches!(verb.as_str(), "build" | "run" | "check" | "clippy" | "plan" | "why" | "clean" | "nuke" | "daemon" | "update" | "add" | "remove" | "test" | "configure") { println!("{HELP}"); return Ok(if verb.is_empty() || verb == "help" || verb == "--help" { 0 } else { 2 }) }
     o.test |= verb == "test";
     o.check |= verb == "check" || verb == "clippy";
     let cwd = env::current_dir()?;
@@ -132,6 +137,7 @@ fn real() -> Result<i32> {
         if verb == "add" { add::add(&cwd, &names, &how, &plain, &ui)? } else { add::remove(&cwd, &names, &how, &plain, &ui)? }
         return Ok(0)
     }
+    if verb == "configure" { configure::configure(&cwd, name.as_deref(), &configure::How { release: o.release, yes, dry }, &flags, &linker, &ui::Ui::new(&cwd, false, false, clock))?; return Ok(0) }
     if verb == "update" {
         let (new, old, file, text) = graph::plan_update(&cwd, &plain, keep)?;
         if dry { print!("{}", resolve::write(&new, &text)); return Ok(0) }

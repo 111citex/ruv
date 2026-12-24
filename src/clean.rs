@@ -1,7 +1,7 @@
 //! `ruv clean old`, `ruv clean full` and `ruv nuke`.
 use crate::{store, ui::{Ui, time}, util::*};
 use anyhow::{Result, bail};
-use std::{collections::{HashMap, HashSet}, fs, io::{IsTerminal, Write}, path::Path, time::{Duration, Instant, SystemTime}};
+use std::{collections::{HashMap, HashSet}, fs, io::IsTerminal, path::Path, time::{Duration, Instant, SystemTime}};
 
 pub fn bytes(n: u64) -> String { match n { 0..1_000_000 => format!("{} KB", n / 1000), 1_000_000..1_000_000_000 => format!("{} MB", n / 1_000_000), _ => format!("{:.1} GB", n as f64 / 1e9) } }
 
@@ -54,16 +54,8 @@ fn sentence() -> Result<String> {
     Ok(PARTS.iter().zip(b).skip((b[4] % 2) as usize).map(|(w, r)| w[r as usize % w.len()]).collect::<Vec<_>>().join(" "))
 }
 
-fn ask(q: &str) -> Result<String> {
-    eprint!("{q} ");
-    std::io::stderr().flush()?;
-    let mut s = String::new();
-    std::io::stdin().read_line(&mut s)?;
-    Ok(s.trim().to_owned())
-}
-
 /// All that ruv keeps, by name: `RUV_HOME` may point anywhere, so never just the folder itself.
-const KEPT: [&str; 17] = ["passed", "known", "index", "hashes", "scripts", "prelinked", "daemon", "busy", "store", "records", "last", "inc", "plans", "toolchains", "locks", "times", "trimmed"];
+const KEPT: [&str; 18] = ["configured", "passed", "known", "index", "hashes", "scripts", "prelinked", "daemon", "busy", "store", "records", "last", "inc", "plans", "toolchains", "locks", "times", "trimmed"];
 
 pub fn nuke(ui: &Ui) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() { bail!("nuke only works by hand, in a terminal") }
