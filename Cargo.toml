@@ -2,6 +2,13 @@
 name = "ruv"
 version = "0.1.0"
 edition = "2024"
+authors = ["Mohamed A."]
+description = "A fast Rust build tool and cargo alternative: shared build store, builds on save, hot reload, parallel tests"
+license = "Apache-2.0"
+repository = "https://github.com/111citex/ruv"
+readme = "README.md"
+keywords = ["cargo", "build", "compile", "hot-reload", "cache"]
+categories = ["development-tools::build-utils", "development-tools", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0.105"
