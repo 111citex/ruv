@@ -5,6 +5,7 @@
 //! ```toml
 //! [daemon]
 //! enabled = true
+//! build_after_check = true   # code without errors is built in the background. false: only when asked for
 //! idle_minutes = 30     # quits after this long without a save or a command
 //! [memory]
 //! limit = "30%"         # of memory, at most, for files read ahead. "0%" turns it off
@@ -25,9 +26,11 @@ fn hold(project: &Path) -> Result<Option<fs::File>> {
     Ok((unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f))
 }
 
+fn set(project: &Path, k: &str) -> bool { config::ours(project).get("daemon").and_then(|d| d.get(k)).and_then(|x| x.as_bool()) != Some(false) }
+
 /// Remembers this command for the next save, and starts the daemon if there's none. Never gets in the way of a build.
 pub fn note(project: &Path, verb: &str, args: &[String], folders: &[PathBuf], used: &[PathBuf]) {
-    let on = config::ours(project).get("daemon").and_then(|d| d.get("enabled")).and_then(|x| x.as_bool()) != Some(false);
+    let (on, ahead) = (set(project, "enabled"), set(project, "build_after_check"));
     if !on || env::var_os("CI").is_some() || env::var_os("RUV_DAEMON").is_some() { return }
     let go = || -> Result<()> {
         let kind = if matches!(verb, "check" | "clippy") { "check" } else { "build" };
@@ -35,6 +38,13 @@ pub fn note(project: &Path, verb: &str, args: &[String], folders: &[PathBuf], us
         let p = file(project, "json");
         let mut v = read_json(&p).unwrap_or(json!({}));
         v[kind] = json!({"verb": if kind == "build" { "build" } else { verb }, "args": args, "cwd": env::current_dir()?, "env": vars});
+        // Nobody asked for a build yet. The program will be wanted at some point, and then it's there.
+        if v["build"].is_null() || v["build"]["guess"] == true {
+            v["build"] = if kind == "check" && ahead && !args.iter().any(|a| a == "--release" || a == "-r") {
+                let args: Vec<_> = args.iter().filter(|a| *a != "--all-targets" && !a.starts_with("--message-format")).collect();
+                json!({"verb": "build", "args": args, "cwd": v[kind]["cwd"], "env": v[kind]["env"], "guess": true})
+            } else { Value::Null };
+        }
         v["folders"] = json!(folders);
         v["used"] = json!(used);
         // Written even if it's the same: its time shows the project is in use.
@@ -165,7 +175,8 @@ pub fn watch(project: &Path) -> Result<()> {
     for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { unsafe { libc::signal(s, stopped as extern "C" fn(i32) as libc::sighandler_t) }; }
     let mut unsaved = true;
     let mut child: Option<Child> = None;
-    let mut queue: Vec<&str> = vec![];
+    // If that's what was just done, it's over at once.
+    let mut queue: Vec<&str> = vec!["build"];
     let mut last = Instant::now();
     let mut recent: Vec<Instant> = vec![];
     loop {
@@ -193,7 +204,8 @@ pub fn watch(project: &Path) -> Result<()> {
         }
         if !queue.is_empty() {
             let k = queue.remove(0);
-            if let Some(v) = read_json(&recipe) && !v[k].is_null() { child = start(&v[k]) }
+            // Read each time, so turning it off counts right away.
+            if (k != "build" || set(project, "build_after_check")) && let Some(v) = read_json(&recipe) && !v[k].is_null() { child = start(&v[k]) }
             continue
         }
         let asked = fs::metadata(&recipe).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).unwrap_or_default();

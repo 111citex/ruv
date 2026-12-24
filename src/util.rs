@@ -4,7 +4,7 @@ use std::{env, fs, os::fd::AsRawFd, path::{Path, PathBuf}, sync::OnceLock};
 
 pub fn root() -> &'static Path {
     static R: OnceLock<PathBuf> = OnceLock::new();
-    R.get_or_init(|| env::var_os("RUV_HOME").map(PathBuf::from).unwrap_or_else(|| {
+    R.get_or_init(|| env::var_os("RUV_HOME").and_then(|h| std::path::absolute(h).ok()).unwrap_or_else(|| {
         let base = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME is not set")).join(".cache"));
         base.join("ruv")
     }))
