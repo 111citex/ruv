@@ -39,7 +39,8 @@ ruv clean full                      deletes all builds of this project and its p
 ruv nuke                            deletes everything ruv ever built, for every project. It asks first
 ruv daemon [stop]                   what builds on save here, and stopping it. It starts by itself
 ruv why [NAME]                      why the last build had to redo something
-ruv plan [--check]                  what would be compiled, without doing it";
+ruv plan [--check]                  what would be compiled, without doing it
+ruv --version                       which ruv this is";
 
 /// Every config file's flags are joined, so the same `-C` often arrives twice and would split the store.
 fn flags(c: &toml::Table, host: &str, cfgs: &[String]) -> Result<(Vec<String>, Option<String>)> {
@@ -74,6 +75,7 @@ fn real() -> Result<i32> {
     let given: Vec<String> = args.iter().skip(1).cloned().collect();
     let mut it = args.into_iter();
     let verb = it.next().unwrap_or_default();
+    if matches!(verb.as_str(), "--version" | "-V" | "version") { println!("ruv {}", env!("CARGO_PKG_VERSION")); return Ok(0) }
     let (mut o, mut json, mut quiet, mut name) = (graph::Options::default(), false, false, None);
     let mut yes = false;
     let (mut dry, mut keep, mut dev, mut for_build, mut optional, mut later) = (false, false, false, false, false, false);

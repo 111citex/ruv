@@ -14,7 +14,7 @@ $ ruv run
 - **Quick linking.** Dependencies are linked once into a shared library, so an edit only links your own code.
 
 > [!WARNING]
-> ruv is new and has mostly been used on its author's projects. Keep cargo around, and please [report](https://github.com/111citex/ruv/issues) what doesn't work.
+> ruv is new and has mostly been used on its author's projects. Keep cargo around, and please [report](https://github.com/111citex/ruv/issues) what doesn't work, with your `ruv --version`.
 
 ## How fast is it? ruv vs cargo
 
