@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{env, fs, os::fd::AsRawFd, path::{Path, PathBuf}, sync::OnceLock};
 
@@ -30,6 +30,19 @@ pub fn ask(q: &str) -> Result<String> {
 
 /// Whether a file has these bytes in it.
 pub fn contains(p: &Path, what: &[u8]) -> bool { fs::read(p).is_ok_and(|b| memchr::memmem::find(&b, what).is_some()) }
+
+/// Puts a file from the store somewhere, as a link to it if possible. Whatever is there is replaced in one step.
+///
+/// Never by writing to `to`: that may be a link to `from` already, and opening it for writing would empty both.
+pub fn put(from: &Path, to: &Path) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = to.with_file_name(format!(".ruv-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = fs::remove_file(&tmp);
+    let r = fs::hard_link(from, &tmp).or_else(|_| fs::copy(from, &tmp).map(|_| ())).and_then(|_| fs::rename(&tmp, to));
+    // If both were the same file already, renaming does nothing and leaves this one.
+    let _ = fs::remove_file(&tmp);
+    r.with_context(|| format!("putting {} in place", to.display()))
+}
 
 pub fn hash(s: &str) -> String { blake3::hash(s.as_bytes()).to_hex()[..32].to_owned() }
 
@@ -145,4 +158,27 @@ pub fn busy(alone: bool) -> Result<Option<Lock>> {
 pub fn mark(what: &str) {
     static T: OnceLock<Option<std::time::Instant>> = OnceLock::new();
     if let Some(t) = T.get_or_init(|| env::var_os("RUV_TIMES").map(|_| std::time::Instant::now())) { eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn putting_never_empties_the_original() {
+        let d = std::env::temp_dir().join(format!("ruv-put-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::write(&a, "a whole program").unwrap();
+        // Nothing there, the same file, and another one.
+        put(&a, &b).unwrap();
+        put(&a, &b).unwrap();
+        fs::remove_file(&b).unwrap();
+        fs::write(&b, "something else").unwrap();
+        put(&a, &b).unwrap();
+        // Many at once.
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| for _ in 0..200 { put(&a, &b).unwrap() }); });
+        let r = (fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap(), fs::read_dir(&d).unwrap().count());
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(r, ("a whole program".to_owned(), "a whole program".to_owned(), 2));
+    }
 }

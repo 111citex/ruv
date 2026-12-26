@@ -191,6 +191,8 @@ impl<'a> Exec<'a> {
     /// Puts the programs in `target/ruv/`. They are links into the store, not copies.
     pub fn place(&self) -> Result<Vec<PathBuf>> {
         let mut out = vec![];
+        // The daemon and others may do the same right now, and what's noted has to be about what's there.
+        let _one = lock(&format!("place-{}", hash(&self.program_dir().display().to_string())))?;
         for &i in &self.g.roots {
             let k = &self.g.units[i].key;
             if k.mode != Mode::Build || !matches!(self.kind(i), "bin" | "example") { continue }
@@ -205,14 +207,13 @@ impl<'a> Exec<'a> {
             let state = |p: &Path| fs::metadata(p).ok().map(|m| format!("{} {} {:?}", made.id, m.len(), m.modified().ok()));
             let whole = fs::read_dir(from.with_file_name(".ruv")).into_iter().flatten().flatten().all(|l| dir.join(".ruv").join(l.file_name()).exists());
             if !whole || state(&to).is_none_or(|x| fs::read_to_string(&mark).ok() != Some(x)) {
-                let _ = fs::remove_file(&to);
-                if fs::hard_link(&from, &to).is_err() { fs::copy(&from, &to)?; }
+                put(&from, &to)?;
                 // Its prelinked dependencies are looked for beside it.
                 for l in fs::read_dir(from.with_file_name(".ruv")).into_iter().flatten().flatten() {
                     let to = dir.join(".ruv").join(l.file_name());
                     fs::create_dir_all(dir.join(".ruv"))?;
                     let real = l.path().canonicalize()?;
-                    if !to.exists() && fs::hard_link(&real, &to).is_err() { fs::copy(&real, &to)?; }
+                    if !to.exists() { put(&real, &to)? }
                 }
                 if let Some(x) = state(&to) { write_atomic(&mark, x.as_bytes())? }
             }
@@ -389,7 +390,9 @@ impl<'a> Exec<'a> {
         if pieces { inputs.push(("running hot".into(), "1".into())) }
         let set: HashMap<String, String> = envs.iter().cloned().collect();
         let (base, hit) = self.lookup(i, &inputs, &set, folder)?;
-        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set, folder); (Some(l), again.or(hit)) };
+        let sound = |r: Result<String, String>| r.and_then(|id| if self.intact(i, &id) { Ok(id) } else { Err("the program was changed after it was made".to_owned()) });
+        let hit = sound(hit);
+        let (_lock, hit) = if hit.is_ok() { (None, hit) } else { let l = lock(&base)?; let again = store::find(&base, &set, folder).map_err(Option::unwrap_or_default); (Some(l), sound(again).or(hit)) };
         let why = match hit {
             Ok(id) => {
                 let dir = store::dir(&id);
@@ -493,6 +496,8 @@ impl<'a> Exec<'a> {
         fs::write(dir.join("messages"), messages)?;
         fs::write(dir.join("info"), json!({"name": m.name, "ident": home, "dir": if p.source.is_none() { Some(&m.dir) } else { None }, "version": m.version, "source": p.source, "kind": t.kind, "check": check, "features": k.features, "opt": k.profile.opt, "debug": k.profile.debug,
             "assertions": k.profile.debug_assertions, "overflow": k.profile.overflow_checks, "units": k.profile.codegen_units, "flags": self.set.flags, "rustc": self.g.tool.version, "host": k.host, "seconds": clock.elapsed().as_secs_f64()}).to_string())?;
+        // The program in `target` is the same file, so whoever changes that one changes this one. See `intact`.
+        if let Some(n) = self.program(i, &dir).and_then(|p| fs::metadata(p).ok()) { fs::write(dir.join("size"), n.len().to_string())? }
         fs::write(dir.join("ok"), "")?;
         let o = self.output(&id, i, &dir)?;
         let (files, vars) = read_deps(&deps_file, cwd, p.source.is_some())?;
@@ -502,6 +507,21 @@ impl<'a> Exec<'a> {
         if hot { hot::tidy(home) }
         mark("tidied");
         Ok(Some(o))
+    }
+
+    /// If that's what it is: tests and build scripts too.
+    fn program(&self, i: usize, dir: &Path) -> Option<PathBuf> {
+        let k = &self.g.units[i].key;
+        let t = &self.g.pkgs[k.pkg].manifest.targets[k.target];
+        Some(dir.join(format!("{}-{}", crate_name(&t.name), self.idents[i]))).filter(|p| k.mode == Mode::Test || k.mode == Mode::Build && matches!(t.kind, "bin" | "example" | "custom-build") && !p.is_dir())
+    }
+
+    /// Whether a program is still as it was made. Those from before its size was noted at least have to have something in them.
+    fn intact(&self, i: usize, id: &str) -> bool {
+        let dir = store::dir(id);
+        let Some(p) = self.program(i, &dir) else { return true };
+        let n = fs::metadata(p).map_or(0, |m| m.len());
+        n > 0 && fs::read_to_string(dir.join("size")).ok().and_then(|s| s.parse().ok()).is_none_or(|s: u64| s == n)
     }
 
     fn output(&self, id: &str, i: usize, dir: &Path) -> Result<Out> {
